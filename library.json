@@ -1,6 +1,6 @@
 {
   "name": "MosheSP32",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "mosh (mobile shell) client for ESP32 — interactive terminal over UDP/SSP, wire-compatible with stock mosh-server. GPLv3.",
   "keywords": "mosh, ssh, terminal, esp32, mobile-shell",
   "license": "GPL-3.0-or-later",

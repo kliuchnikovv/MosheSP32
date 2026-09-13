@@ -167,6 +167,10 @@ void MoshClient::poll() {
       std::string out;
       if (mosh::proto::extract_hoststring(inst, ilen, out) && !out.empty()) {
         _term.feed((const uint8_t*)out.data(), out.size());
+        // Hand the raw host bytes (terminal escapes) to a consumer that wants
+        // to render with its own emulator (e.g. one with richer glyph support)
+        // instead of, or in addition to, the built-in MoshTerminal.
+        if (_onHostBytes) _onHostBytes((const uint8_t*)out.data(), out.size());
       }
 
       _frames++;

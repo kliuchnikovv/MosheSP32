@@ -82,6 +82,11 @@ class MoshClient {
 
   void onFrame(std::function<void()> cb) { _onFrame = cb; }
 
+  // Receive the raw host output bytes (terminal escape sequences) of each
+  // decoded frame, for rendering with your own terminal emulator instead of
+  // (or alongside) the built-in MoshTerminal. Called from poll()/the poll task.
+  void onHostBytes(std::function<void(const uint8_t*, size_t)> cb) { _onHostBytes = cb; }
+
  private:
   static const uint64_t DIRECTION_MASK = (uint64_t)1 << 63;
   static const uint64_t SEQUENCE_MASK  = ~DIRECTION_MASK;
@@ -122,6 +127,7 @@ class MoshClient {
   bool _connected = false;
 
   std::function<void()> _onFrame;
+  std::function<void(const uint8_t*, size_t)> _onHostBytes;
 };
 
 #endif // MOSHE_MOSHCLIENT_H
