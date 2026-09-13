@@ -1,0 +1,5 @@
+MoshClient	KEYWORD1
+MoshTerminal	KEYWORD1
+poll	KEYWORD2
+sendKey	KEYWORD2
+screen	KEYWORD2

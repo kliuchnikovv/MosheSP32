@@ -1,0 +1,12 @@
+Native Tests
+============
+
+This directory contains unit tests that run on the `native` platform (host machine, std-C++).
+
+Native tests cover pure-C++ internals (parsing, encoding, terminal state machine) that are
+platform-independent. They do NOT test ESP32-specific code (GPIO, SPI, WiFi, etc.) —
+those are integration tests run on hardware.
+
+Each test file uses UNITY framework with a per-file `main()` that calls UNITY_BEGIN/END.
+
+See MosheSP32/platformio.ini [env:native] for build configuration.

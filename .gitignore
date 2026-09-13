@@ -1,0 +1,5 @@
+.pio/
+.vscode/
+.DS_Store
+# never commit real credentials — only *.example.h templates
+**/secrets.h
