@@ -67,6 +67,7 @@ bool MoshClient::begin(IPAddress host, uint16_t port, const char* key_b64,
   _frames = 0;
   _connected = false;
   _lastSend = 0;
+  _lastUserDiff.clear();   // fresh accumulated UserStream for this session
 
   // Initial resize: the server needs our size before it will render. This is
   // naturally the first user event, so _userNum advances 0 -> 1.
@@ -80,7 +81,15 @@ void MoshClient::pushUserDiff(const std::string& userDiff) {
   // _userNum must be strictly monotonic: mosh drops a regressed new_num, which
   // would wedge input. Always advance, never reset.
   _userNum++;
-  _lastUserDiff = userDiff;
+  // The UserStream must ACCUMULATE: state K's stream is *all* events so far,
+  // so that state K nests state K-1 as a prefix (mosh's diff_from assumes the
+  // newer state contains the older one). Sending only the latest single event
+  // as the whole state (from old_num=0) makes successive states non-nesting,
+  // which desyncs the server's UserStream after the first keystroke and stops
+  // it feeding input to the PTY. Concatenating each event's single-instruction
+  // UserMessage yields one valid multi-instruction UserMessage = the full diff
+  // from the empty state 0. (`userDiff` is one such single-event UserMessage.)
+  _lastUserDiff += userDiff;
   sendUserStateLocked(_lastUserDiff, _userNum);
   _lastSend = millis();
   if (_txMtx) xSemaphoreGive(_txMtx);
