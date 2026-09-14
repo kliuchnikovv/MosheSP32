@@ -41,12 +41,13 @@ static bool parse_connect(const String& out, String& port, String& key) {
 }
 
 bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
-         String& outPort, String& outKey, const char* moshServerPath) {
+         String& outPort, String& outKey, const char* moshServerPath,
+         int preconnectedFd) {
   String cmd = String("LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 ") + moshServerPath +
                " new -s -c 8";
 
   ssh_session s = ssh_new();
-  if (!s) return false;
+  if (!s) { Serial.println("[boot] ssh_new failed"); return false; }
 
   uint16_t p = sshPort;
   ssh_options_set(s, SSH_OPTIONS_HOST, host.toString().c_str());
@@ -55,30 +56,49 @@ bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
   long tmo = 12000000;  // 12s
   ssh_options_set(s, SSH_OPTIONS_TIMEOUT_USEC, &tmo);
 
-  if (ssh_connect(s) != SSH_OK) {
+  // Route the TCP through a tunnel: if the caller pre-connected the socket
+  // (e.g. via the Tailscale WG stack), give libssh that fd so it skips its own
+  // connect() and just runs the SSH protocol over it.
+  if (preconnectedFd >= 0) {
+    socket_t sfd = (socket_t)preconnectedFd;
+    ssh_options_set(s, SSH_OPTIONS_FD, &sfd);
+  }
+
+  uint32_t tc = millis();
+  Serial.printf("[boot] ssh_connect %s:%u (fd=%d) ...\n", host.toString().c_str(), p, preconnectedFd);
+  int rc = ssh_connect(s);
+  if (rc != SSH_OK) {
+    Serial.printf("[boot] ssh_connect FAIL rc=%d after %ums: %s\n",
+                  rc, (unsigned)(millis() - tc), ssh_get_error(s));
     ssh_free(s);
     return false;
   }
+  Serial.printf("[boot] ssh_connect OK in %ums\n", (unsigned)(millis() - tc));
   if (ssh_userauth_password(s, nullptr, pass) != SSH_AUTH_SUCCESS) {
+    Serial.printf("[boot] auth FAIL: %s\n", ssh_get_error(s));
     ssh_disconnect(s);
     ssh_free(s);
     return false;
   }
+  Serial.println("[boot] auth OK");
 
   ssh_channel ch = ssh_channel_new(s);
   if (!ch || ssh_channel_open_session(ch) != SSH_OK) {
+    Serial.println("[boot] channel open FAIL");
     if (ch) ssh_channel_free(ch);
     ssh_disconnect(s);
     ssh_free(s);
     return false;
   }
   if (ssh_channel_request_exec(ch, cmd.c_str()) != SSH_OK) {
+    Serial.printf("[boot] exec FAIL: %s\n", ssh_get_error(s));
     ssh_channel_close(ch);
     ssh_channel_free(ch);
     ssh_disconnect(s);
     ssh_free(s);
     return false;
   }
+  Serial.println("[boot] exec sent, reading mosh-server output ...");
 
   String out;
   char buf[257];
@@ -100,7 +120,13 @@ bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
   ssh_disconnect(s);
   ssh_free(s);
 
-  return parse_connect(out, outPort, outKey);
+  bool ok = parse_connect(out, outPort, outKey);
+  Serial.printf("[boot] read %d bytes, parse=%s\n", (int)out.length(), ok ? "OK" : "FAIL");
+  if (!ok && out.length()) {
+    Serial.print("[boot] raw: ");
+    Serial.println(out.substring(0, out.length() < 200 ? out.length() : 200));
+  }
+  return ok;
 }
 
 }  // namespace MoshBootstrap

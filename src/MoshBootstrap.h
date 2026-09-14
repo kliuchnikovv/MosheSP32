@@ -47,9 +47,17 @@ namespace MoshBootstrap {
 // absolute path (e.g. "/opt/homebrew/bin/mosh-server") for a non-interactive
 // SSH session, which typically does not source the shell's Homebrew PATH.
 // Returns true and fills outPort/outKey on success.
+//
+// `preconnectedFd`: if >= 0, an ALREADY-CONNECTED TCP socket to host:sshPort is
+// handed to libssh via SSH_OPTIONS_FD instead of libssh doing its own connect().
+// Use this to route the SSH bootstrap through a VPN/tunnel stack (e.g. a
+// Tailscale WG netif) whose handshake a cold connect() would not trigger. libssh
+// takes ownership of the fd and closes it on ssh_free(). Default -1 = libssh
+// connects to host:sshPort itself (plain LAN/Internet path).
 bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
          String& outPort, String& outKey,
-         const char* moshServerPath = "mosh-server");
+         const char* moshServerPath = "mosh-server",
+         int preconnectedFd = -1);
 
 }  // namespace MoshBootstrap
 
