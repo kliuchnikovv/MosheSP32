@@ -42,7 +42,7 @@ static bool parse_connect(const String& out, String& port, String& key) {
 
 bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
          String& outPort, String& outKey, const char* moshServerPath,
-         int preconnectedFd) {
+         int preconnectedFd, void (*hsLock)(), void (*hsUnlock)()) {
   String cmd = String("LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 ") + moshServerPath +
                " new -s -c 8";
 
@@ -66,7 +66,11 @@ bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
 
   uint32_t tc = millis();
   Serial.printf("[boot] ssh_connect %s:%u (fd=%d) ...\n", host.toString().c_str(), p, preconnectedFd);
+  // Serialize the SSH key exchange (SHA-heavy) against a concurrent DERP TLS
+  // handshake — one hardware SHA, and the second esp-sha alloc fails otherwise.
+  if (hsLock) hsLock();
   int rc = ssh_connect(s);
+  if (hsUnlock) hsUnlock();
   if (rc != SSH_OK) {
     Serial.printf("[boot] ssh_connect FAIL rc=%d after %ums: %s\n",
                   rc, (unsigned)(millis() - tc), ssh_get_error(s));

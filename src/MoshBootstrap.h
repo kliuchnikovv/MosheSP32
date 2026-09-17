@@ -54,10 +54,15 @@ namespace MoshBootstrap {
 // Tailscale WG netif) whose handshake a cold connect() would not trigger. libssh
 // takes ownership of the fd and closes it on ssh_free(). Default -1 = libssh
 // connects to host:sshPort itself (plain LAN/Internet path).
+// `hsLock`/`hsUnlock`: optional callbacks wrapped tightly around ssh_connect()
+// (the SSH key exchange — the SHA-heavy phase). Use them to serialize this KEX
+// against another hardware-SHA user (e.g. a DERP TLS handshake) on chips with a
+// single SHA accelerator, so the second esp-sha DMA-buffer alloc doesn't fail.
 bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
          String& outPort, String& outKey,
          const char* moshServerPath = "mosh-server",
-         int preconnectedFd = -1);
+         int preconnectedFd = -1,
+         void (*hsLock)() = nullptr, void (*hsUnlock)() = nullptr);
 
 }  // namespace MoshBootstrap
 
