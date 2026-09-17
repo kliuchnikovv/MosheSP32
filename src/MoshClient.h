@@ -111,6 +111,11 @@ class MoshClient {
   MoshTerminal     _term;
   mosh::ssp::Reassembler _reasm;
 
+  // inflate() output scratch, Reassembler::CAP bytes, allocated off internal
+  // DRAM in begin() (see internal/big_alloc.h). A member, not a function-
+  // static, so it isn't permanently resident when no mosh session runs.
+  uint8_t* _inflateBuf = nullptr;
+
   // Serializes the send path: beginTask()'s poll task (heartbeat re-send)
   // and the app task (sendKey/sendKeys/resize) both call in concurrently.
   SemaphoreHandle_t _txMtx = nullptr;

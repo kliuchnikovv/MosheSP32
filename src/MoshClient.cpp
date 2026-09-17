@@ -23,6 +23,7 @@
 #include "internal/proto.h"
 #include "internal/zlib_stored.h"
 #include "internal/inflate.h"
+#include "internal/big_alloc.h"
 
 using Crypto::Session;
 using Crypto::Base64Key;
@@ -35,6 +36,8 @@ MoshClient::MoshClient() {}
 MoshClient::~MoshClient() {
   delete _sess;
   _sess = nullptr;
+  mosh::big_free(_inflateBuf);
+  _inflateBuf = nullptr;
 }
 
 bool MoshClient::begin(IPAddress host, uint16_t port, const char* key_b64,
@@ -55,6 +58,13 @@ bool MoshClient::begin(IPAddress host, uint16_t port, const char* key_b64,
   }
 
   if (!_udp.begin(60111)) return false;
+
+  // inflate() output scratch (PSRAM-preferred). Allocated once per client and
+  // reused across sessions; only re-tried here if a previous begin() failed.
+  if (!_inflateBuf) {
+    _inflateBuf = static_cast<uint8_t*>(mosh::big_alloc(mosh::ssp::Reassembler::CAP));
+    if (!_inflateBuf) return false;
+  }
 
   _term.init(rows, cols);
 
@@ -164,10 +174,10 @@ void MoshClient::poll() {
       int total = _reasm.add(frag);
       if (total < 0) return;  // not complete yet
 
-      static uint8_t inst[32768];  // match Reassembler::CAP
+      uint8_t* inst = _inflateBuf;   // CAP-byte PSRAM scratch, owned by begin()
       size_t ilen = 0;
-      if (!mosh::inflate(_reasm.data(), _reasm.size(), inst, sizeof(inst),
-                         ilen)) {
+      if (!mosh::inflate(_reasm.data(), _reasm.size(), inst,
+                         mosh::ssp::Reassembler::CAP, ilen)) {
         return;
       }
 

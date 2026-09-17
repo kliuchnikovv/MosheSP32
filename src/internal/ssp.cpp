@@ -5,6 +5,8 @@
 
 #include <cstring>
 
+#include "internal/big_alloc.h"
+
 namespace mosh::ssp {
 
 std::string frame_payload(uint16_t ts, uint16_t tsReply, const std::string& transportPayload) {
@@ -42,9 +44,14 @@ bool parse_fragment(const uint8_t* p, size_t n, Fragment& out) {
   return true;
 }
 
-Reassembler::Reassembler() : id_(0), expect_(0), len_(0), active_(false) {}
+Reassembler::Reassembler()
+    : buf_(static_cast<uint8_t*>(mosh::big_alloc(CAP))),
+      id_(0), expect_(0), len_(0), active_(false) {}
+
+Reassembler::~Reassembler() { mosh::big_free(buf_); }
 
 int Reassembler::add(const Fragment& frag) {
+  if (!buf_) return -1;   // allocation failed: never assemble into a null buffer
   if (frag.num == 0) {
     id_ = frag.id;
     active_ = true;

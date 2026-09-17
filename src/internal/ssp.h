@@ -39,13 +39,18 @@ class Reassembler {
   static const size_t CAP = 32768;
 
   Reassembler();
+  ~Reassembler();
+
+  // Owns a raw CAP-byte buffer (PSRAM-preferred); copying would double-free.
+  Reassembler(const Reassembler&) = delete;
+  Reassembler& operator=(const Reassembler&) = delete;
 
   int add(const Fragment& frag);
   const uint8_t* data() const { return buf_; }
   size_t size() const { return len_; }
 
  private:
-  uint8_t buf_[CAP];
+  uint8_t* buf_;   // CAP bytes, allocated off internal DRAM — see big_alloc.h
   uint64_t id_;
   uint16_t expect_;
   size_t len_;
