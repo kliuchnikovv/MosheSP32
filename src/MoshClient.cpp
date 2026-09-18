@@ -19,6 +19,7 @@
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <cstdio>   // snprintf (buildRepaint cursor/position sequences)
 
 #include "internal/proto.h"
 #include "internal/zlib_stored.h"
@@ -108,7 +109,12 @@ void MoshClient::pushUserDiff(const std::string& userDiff) {
 void MoshClient::sendUserStateLocked(const std::string& userDiff, uint64_t newNum) {
   if (!_sess) return;
 
-  const uint64_t ack = (_ack == MOSH_INCREMENTAL) ? _serverNewNum : 0;
+  // Always ack the latest server state, even in MOSH_FULL_REPAINT. Acking 0 used
+  // to force the server to resend full frames, but that also made it re-emit a
+  // stale BEL every frame (bell edge lost). We now ack incrementally — so BELs
+  // are edge-correct — and reconstruct the full repaint locally from _term
+  // (see buildRepaint) for the downstream emulator.
+  const uint64_t ack = _serverNewNum;
 
   std::string inst =
       mosh::proto::build_client_instruction(2, /*old*/ 0, newNum, ack,
@@ -186,10 +192,22 @@ void MoshClient::poll() {
       std::string out;
       if (mosh::proto::extract_hoststring(inst, ilen, out) && !out.empty()) {
         _term.feed((const uint8_t*)out.data(), out.size());
-        // Hand the raw host bytes (terminal escapes) to a consumer that wants
-        // to render with its own emulator (e.g. one with richer glyph support)
-        // instead of, or in addition to, the built-in MoshTerminal.
-        if (_onHostBytes) _onHostBytes((const uint8_t*)out.data(), out.size());
+
+        // Ring for each genuine new bell. Incremental ack makes the server's BEL
+        // edge-correct, so a rise in _term.bellCount() is exactly one real bell.
+        while (_bellSeen < _term.bellCount()) { _bellSeen++; if (_onBell) _onBell(); }
+
+        // Hand host bytes to a downstream emulator. In FULL_REPAINT mode we send
+        // a locally reconstructed full frame (drift-free, and BEL-free so it does
+        // not double-ring); in INCREMENTAL mode we forward the raw server diff.
+        if (_onHostBytes) {
+          if (_ack == MOSH_FULL_REPAINT) {
+            std::string rp; buildRepaint(rp);
+            _onHostBytes((const uint8_t*)rp.data(), rp.size());
+          } else {
+            _onHostBytes((const uint8_t*)out.data(), out.size());
+          }
+        }
       }
 
       _frames++;
@@ -199,6 +217,53 @@ void MoshClient::poll() {
       // Bad/forged packet — ignore and keep polling.
     }
   }
+}
+
+// Encode one Unicode codepoint as UTF-8 onto `s`.
+static void append_utf8(std::string& s, uint32_t cp) {
+  if (cp < 0x80) {
+    s.push_back((char)cp);
+  } else if (cp < 0x800) {
+    s.push_back((char)(0xC0 | (cp >> 6)));
+    s.push_back((char)(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    s.push_back((char)(0xE0 | (cp >> 12)));
+    s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+    s.push_back((char)(0x80 | (cp & 0x3F)));
+  } else {
+    s.push_back((char)(0xF0 | (cp >> 18)));
+    s.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+    s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+    s.push_back((char)(0x80 | (cp & 0x3F)));
+  }
+}
+
+void MoshClient::buildRepaint(std::string& out) {
+  out.clear();
+  out += "\x1b[H\x1b[2J\x1b[m";           // cursor home + clear + reset SGR (dim off)
+  const uint16_t R = _term.rows(), C = _term.cols();
+  char seq[24];
+  bool dimOn = false;                     // mirrors the emitted SGR dim state
+  for (uint16_t r = 0; r < R; r++) {
+    // Trailing spaces need not be redrawn — the clear above already blanked them.
+    int last = -1;
+    for (uint16_t c = 0; c < C; c++) if (_term.cell(r, c) != ' ') last = c;
+    if (last < 0) continue;               // whole row is blank
+    int n = snprintf(seq, sizeof seq, "\x1b[%u;1H", (unsigned)(r + 1));
+    out.append(seq, n);
+    for (int c = 0; c <= last; c++) {
+      bool d = _term.cellDim(r, (uint16_t)c);
+      if (d != dimOn) { out += d ? "\x1b[2m" : "\x1b[22m"; dimOn = d; }  // grey run toggle
+      uint32_t cp = _term.cell(r, (uint16_t)c);
+      append_utf8(out, cp ? cp : ' ');
+    }
+  }
+  if (dimOn) out += "\x1b[22m";           // leave SGR clean
+  // Restore cursor position + visibility to match the live screen.
+  int n = snprintf(seq, sizeof seq, "\x1b[%u;%uH",
+                   (unsigned)(_term.cursorRow() + 1), (unsigned)(_term.cursorCol() + 1));
+  out.append(seq, n);
+  out += _term.cursorVisible() ? "\x1b[?25h" : "\x1b[?25l";
 }
 
 void MoshClient::taskTrampoline(void* arg) {

@@ -87,6 +87,12 @@ class MoshClient {
   // (or alongside) the built-in MoshTerminal. Called from poll()/the poll task.
   void onHostBytes(std::function<void(const uint8_t*, size_t)> cb) { _onHostBytes = cb; }
 
+  // Fired once per genuine terminal bell. Because the client acks incrementally,
+  // the server includes a BEL in its diff only when a new bell actually rang, so
+  // this is edge-correct (no repeats from full-repaint resyncs). Called from
+  // poll()/the poll task.
+  void onBell(std::function<void()> cb) { _onBell = cb; }
+
  private:
   static const uint64_t DIRECTION_MASK = (uint64_t)1 << 63;
   static const uint64_t SEQUENCE_MASK  = ~DIRECTION_MASK;
@@ -99,6 +105,12 @@ class MoshClient {
   // Advance the monotonic user state number, remember the diff (for idempotent
   // resends), and send it. Shared by resize() and sendKeys().
   void pushUserDiff(const std::string& userDiff);
+
+  // Serialize the current MoshTerminal grid into a full-screen repaint escape
+  // stream (clear + per-row text + cursor). Fed to onHostBytes in
+  // MOSH_FULL_REPAINT mode so a downstream emulator always gets a drift-free
+  // full frame while we still ack incrementally on the wire.
+  void buildRepaint(std::string& out);
 
   static void taskTrampoline(void* arg);
 
@@ -133,6 +145,8 @@ class MoshClient {
 
   std::function<void()> _onFrame;
   std::function<void(const uint8_t*, size_t)> _onHostBytes;
+  std::function<void()> _onBell;
+  uint32_t _bellSeen = 0;       // bells already delivered via _onBell
 };
 
 #endif // MOSHE_MOSHCLIENT_H
