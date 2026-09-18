@@ -41,7 +41,7 @@
 namespace MoshBootstrap {
 
 // SSH into `host:sshPort` as `user`/`pass`, run
-//   LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 <moshServerPath> new -s -c 8
+//   LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 <moshServerPath> new -s -c 256
 // and parse the resulting "MOSH CONNECT <port> <key>" line from stdout.
 // `moshServerPath` defaults to "mosh-server" (relies on PATH); pass an
 // absolute path (e.g. "/opt/homebrew/bin/mosh-server") for a non-interactive

@@ -43,8 +43,13 @@ static bool parse_connect(const String& out, String& port, String& key) {
 bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
          String& outPort, String& outKey, const char* moshServerPath,
          int preconnectedFd, void (*hsLock)(), void (*hsUnlock)()) {
+  // -c 256: mosh must run its terminal in 256-colour mode so it preserves the
+  // grey foregrounds (256-colour index 8 / grey ramp) that the deck renders as a
+  // dither. With -c 8 mosh collapses fg=8 (zsh-autosuggestions) to the default
+  // colour, so the client never sees it as grey. The panel is B/W, so the extra
+  // colour info is only used for dim/grey detection — no downside.
   String cmd = String("LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 ") + moshServerPath +
-               " new -s -c 8";
+               " new -s -c 256";
 
   ssh_session s = ssh_new();
   if (!s) { Serial.println("[boot] ssh_new failed"); return false; }
