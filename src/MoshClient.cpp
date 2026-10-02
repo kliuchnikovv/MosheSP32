@@ -79,6 +79,8 @@ bool MoshClient::begin(IPAddress host, uint16_t port, const char* key_b64,
   _connected = false;
   _lastSend = 0;
   _lastUserDiff.clear();   // fresh accumulated UserStream for this session
+  _pendingEvents.clear();
+  _lastAckedUserNum = 0;
 
   // Initial resize: the server needs our size before it will render. This is
   // naturally the first user event, so _userNum advances 0 -> 1.
@@ -100,7 +102,10 @@ void MoshClient::pushUserDiff(const std::string& userDiff) {
   // it feeding input to the PTY. Concatenating each event's single-instruction
   // UserMessage yields one valid multi-instruction UserMessage = the full diff
   // from the empty state 0. (`userDiff` is one such single-event UserMessage.)
-  _lastUserDiff += userDiff;
+  _pendingEvents.emplace_back(_userNum, userDiff);
+  // Rebuild the outgoing diff from everything still unacked.
+  _lastUserDiff.clear();
+  for (auto& ev : _pendingEvents) _lastUserDiff += ev.second;
   sendUserStateLocked(_lastUserDiff, _userNum);
   _lastSend = millis();
   if (_txMtx) xSemaphoreGive(_txMtx);
@@ -116,8 +121,11 @@ void MoshClient::sendUserStateLocked(const std::string& userDiff, uint64_t newNu
   // (see buildRepaint) for the downstream emulator.
   const uint64_t ack = _serverNewNum;
 
+  // old = highest state the server has acked. The outgoing diff carries only
+  // events after that state, matching the "nest previous" rule without the
+  // unbounded accumulation the pre-ack-tracking version did.
   std::string inst =
-      mosh::proto::build_client_instruction(2, /*old*/ 0, newNum, ack,
+      mosh::proto::build_client_instruction(2, /*old*/ _lastAckedUserNum, newNum, ack,
                                             /*throwaway*/ 0, userDiff);
 
   std::string frag = mosh::ssp::make_fragment(
@@ -189,6 +197,20 @@ void MoshClient::poll() {
 
       _serverNewNum = mosh::proto::find_varint(inst, ilen, 3, _serverNewNum);
 
+      // field4 ack_num = highest client user_state the server has processed.
+      // Drop every pending event up to that point and track it so subsequent
+      // outgoing frames carry only unacked events (bounded diff).
+      uint64_t newAck = mosh::proto::find_varint(inst, ilen, 4, _lastAckedUserNum);
+      if (newAck > _lastAckedUserNum) {
+        if (_txMtx) xSemaphoreTake(_txMtx, portMAX_DELAY);
+        _lastAckedUserNum = newAck;
+        while (!_pendingEvents.empty() && _pendingEvents.front().first <= newAck)
+          _pendingEvents.erase(_pendingEvents.begin());
+        _lastUserDiff.clear();
+        for (auto& ev : _pendingEvents) _lastUserDiff += ev.second;
+        if (_txMtx) xSemaphoreGive(_txMtx);
+      }
+
       std::string out;
       if (mosh::proto::extract_hoststring(inst, ilen, out) && !out.empty()) {
         _term.feed((const uint8_t*)out.data(), out.size());
@@ -197,12 +219,16 @@ void MoshClient::poll() {
         // edge-correct, so a rise in _term.bellCount() is exactly one real bell.
         while (_bellSeen < _term.bellCount()) { _bellSeen++; if (_onBell) _onBell(); }
 
-        // Hand host bytes to a downstream emulator. In FULL_REPAINT mode we send
-        // a locally reconstructed full frame (drift-free, and BEL-free so it does
-        // not double-ring); in INCREMENTAL mode we forward the raw server diff.
+        // Hand host bytes to a downstream emulator. In FULL_REPAINT and
+        // SCROLL_REPAINT modes we send a locally reconstructed full frame
+        // (drift-free, and BEL-free so it doesn't double-ring); SCROLL_REPAINT
+        // additionally prepends "\n" bytes so downstream sees real scrolls.
+        // In INCREMENTAL we forward the raw server diff.
         if (_onHostBytes) {
-          if (_ack == MOSH_FULL_REPAINT) {
-            std::string rp; buildRepaint(rp);
+          if (_ack == MOSH_FULL_REPAINT || _ack == MOSH_SCROLL_REPAINT) {
+            std::string rp;
+            uint32_t scrolls = (_ack == MOSH_SCROLL_REPAINT) ? _term.takeScrollCount() : 0;
+            buildRepaint(rp, scrolls);
             _onHostBytes((const uint8_t*)rp.data(), rp.size());
           } else {
             _onHostBytes((const uint8_t*)out.data(), out.size());
@@ -238,19 +264,37 @@ static void append_utf8(std::string& s, uint32_t cp) {
   }
 }
 
-void MoshClient::buildRepaint(std::string& out) {
+void MoshClient::buildRepaint(std::string& out, uint32_t scrollsHint) {
   out.clear();
-  out += "\x1b[H\x1b[2J\x1b[m";           // cursor home + clear + reset SGR (dim off)
   const uint16_t R = _term.rows(), C = _term.cols();
+  // MOSH_SCROLL_REPAINT: nudge the downstream emulator to scroll before we
+  // clear its grid. The extra "\n"s are emitted at (R, 1) so each one lands
+  // in row R's overflow and drives the downstream's scroll_up path — its
+  // scrollback hook fires with the rows about to be discarded, then our
+  // "\x1b[2J" wipes the frame and we redraw. Capped at R because more than a
+  // full-screen's worth of scrolls can't carry meaningful history anyway (the
+  // outgoing rows are already blank in the downstream).
+  if (scrollsHint > 0) {
+    if (scrollsHint > R) scrollsHint = R;
+    char seq[16]; int n = snprintf(seq, sizeof seq, "\x1b[%u;1H", (unsigned)R);
+    out.append(seq, n);
+    for (uint32_t i = 0; i < scrollsHint; i++) out += '\n';
+  }
+  out += "\x1b[H\x1b[2J\x1b[m";           // cursor home + clear + reset SGR (dim off)
   char seq[24];
   bool dimOn = false;                     // mirrors the emitted SGR dim state
   for (uint16_t r = 0; r < R; r++) {
-    // Trailing spaces need not be redrawn — the clear above already blanked them.
     int last = -1;
     for (uint16_t c = 0; c < C; c++) if (_term.cell(r, c) != ' ') last = c;
-    if (last < 0) continue;               // whole row is blank
-    int n = snprintf(seq, sizeof seq, "\x1b[%u;1H", (unsigned)(r + 1));
+    // Position + erase-to-EOL EVERY row (including fully-blank ones). The
+    // initial `\x1b[2J` SHOULD cover blank rows, but if a downstream
+    // emulator starts rendering mid-update (new frame interrupts the previous
+    // one before clear lands), a blank row that we skipped keeps whatever
+    // stale glyphs the previous frame drew there. Belt and braces: one `K`
+    // per row is 4 bytes extra but guarantees no leftover characters.
+    int n = snprintf(seq, sizeof seq, "\x1b[%u;1H\x1b[K", (unsigned)(r + 1));
     out.append(seq, n);
+    if (last < 0) continue;               // nothing more to write for blank row
     for (int c = 0; c <= last; c++) {
       bool d = _term.cellDim(r, (uint16_t)c);
       if (d != dimOn) { out += d ? "\x1b[2m" : "\x1b[22m"; dimOn = d; }  // grey run toggle

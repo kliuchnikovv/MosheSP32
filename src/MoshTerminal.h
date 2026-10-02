@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <functional>
 
 class MoshTerminal {
  public:
@@ -40,6 +41,32 @@ class MoshTerminal {
 
   void clear();
 
+  // Fires just before scroll() discards the top row from the internal grid,
+  // handing the caller the row about to disappear (cells + per-cell dim +
+  // width). Lets a consumer (e.g. deck's app-ssh) capture scrollback history
+  // that would otherwise be lost — mosh's on-wire protocol carries the target
+  // screen state, not a scroll stream, so this is the only point where the
+  // outgoing row content is still available. Set to nullptr / empty to disable.
+  void onRowShift(std::function<void(const uint32_t*, const bool*, uint16_t)> cb) {
+    _onRowShift = std::move(cb);
+  }
+
+  // Also fire onRowShift for every non-blank row of the current grid just
+  // BEFORE a full-screen clear (\x1b[2J / \x1b[3J). Mosh often emits a diff
+  // as "clear + repaint" for large changes (fast scroll bursts like `seq 1000`
+  // or `cat big-file`), which loses the scroll semantics; enabling this
+  // preserves the pre-clear content in the caller's scrollback. Off by
+  // default because it can duplicate rows when the repaint reproduces the
+  // same content (e.g. some full-frame prompt redraws).
+  void setPreserveOnClear(bool on) { _preserveOnClear = on; }
+
+  // Scrolls the internal grid did since last takeScrollCount(). Read-and-reset —
+  // MoshClient uses this in MOSH_SCROLL_REPAINT mode to prepend the same number
+  // of "\n" bytes to the emitted frame so a downstream emulator scrolls its own
+  // grid identically and its scrollback hook (if any) fires the right number of
+  // times. Naturally-clamped to what actually happened in this internal grid.
+  uint32_t takeScrollCount() { uint32_t n = _scrollsSinceRead; _scrollsSinceRead = 0; return n; }
+
  private:
   enum State { NORM, ESC, CSI, OSC, SCS };
 
@@ -55,6 +82,10 @@ class MoshTerminal {
 
   // UTF-8 decode state
   uint32_t u8cp_ = 0; int u8need_ = 0; int u8have_ = 0;
+
+  std::function<void(const uint32_t*, const bool*, uint16_t)> _onRowShift;
+  bool     _preserveOnClear = false;
+  uint32_t _scrollsSinceRead = 0;
 
   void clearAll();
   void scroll();

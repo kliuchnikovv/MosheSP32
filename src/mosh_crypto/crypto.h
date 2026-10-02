@@ -143,7 +143,15 @@ namespace Crypto {
     AlignedBuffer nonce_buffer;
     
   public:
-    static const int RECEIVE_MTU = 2048;
+    // Was 2048 (the UDP MTU for RX frames). Bumped to 16384 so the TX path
+    // survives large accumulated UserStream states: MoshClient keeps
+    // _lastUserDiff appending every event ever sent in the session (each new
+    // state nests the previous), and doesn't trim it on server ack today.
+    // Under a sustained burst (fast wheel scroll, a held key) the encryption
+    // buffer would overflow at the old 2048 (crypto.cc:207 assert) and the
+    // chip would panic. 16KB gives ~8x headroom before we have to properly
+    // ack-trim the TX accumulator.
+    static const int RECEIVE_MTU = 16384;
     /* Overhead (not counting the nonce, which is handled by network transport) */
     static const int ADDED_BYTES = 16 /* final OCB block */;
 

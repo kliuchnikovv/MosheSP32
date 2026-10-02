@@ -37,6 +37,8 @@
 
 #include <Arduino.h>
 #include <IPAddress.h>
+#include <string>
+#include <vector>
 
 namespace MoshBootstrap {
 
@@ -58,11 +60,17 @@ namespace MoshBootstrap {
 // (the SSH key exchange — the SHA-heavy phase). Use them to serialize this KEX
 // against another hardware-SHA user (e.g. a DERP TLS handshake) on chips with a
 // single SHA accelerator, so the second esp-sha DMA-buffer alloc doesn't fail.
+// `extraEnvs`: each item "KEY=VALUE" is passed to mosh-server as `-l KEY=VALUE`,
+// which sets it in the child shell's environment. sshd's AcceptEnv does NOT
+// cover mosh (sshd only forwards env to the bootstrap command, not to the
+// mosh-server UDP child), so this is how a caller propagates e.g. LC_DECK or a
+// per-connection session name to the user's shell under mosh.
 bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
          String& outPort, String& outKey,
          const char* moshServerPath = "mosh-server",
          int preconnectedFd = -1,
-         void (*hsLock)() = nullptr, void (*hsUnlock)() = nullptr);
+         void (*hsLock)() = nullptr, void (*hsUnlock)() = nullptr,
+         const std::vector<std::string>& extraEnvs = {});
 
 }  // namespace MoshBootstrap
 

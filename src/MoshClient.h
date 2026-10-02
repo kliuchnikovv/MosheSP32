@@ -34,15 +34,35 @@
 #include <cstddef>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "MoshTerminal.h"
 #include "mosh_crypto/crypto.h"
 #include "internal/ssp.h"
 
-// How the client acks the server's screen state:
-//   MOSH_INCREMENTAL   — ack the last received server new_num (normal mode).
-//   MOSH_FULL_REPAINT  — always ack 0, so the server keeps sending full frames.
-enum MoshAckMode { MOSH_INCREMENTAL, MOSH_FULL_REPAINT };
+// How the client acks the server's screen state AND reconstructs the diff it
+// forwards to a downstream emulator:
+//   MOSH_INCREMENTAL         — ack the last received server new_num, and
+//                              forward the raw server diff bytes as-is.
+//                              Minimal traffic; downstream must be a full VT
+//                              emulator (a simplified one may drift).
+//   MOSH_FULL_REPAINT        — ack 0 so the server sends full frames every
+//                              time, and forward a locally-reconstructed
+//                              `\x1b[H\x1b[2J` + rewrite. Drift-free but
+//                              loses scroll semantics: downstream never sees
+//                              a "\n" that overflowed the grid, so it can't
+//                              distinguish scrolls from clears — its own
+//                              scrollback / dirty tracking sees each frame as
+//                              a full clear.
+//   MOSH_SCROLL_REPAINT      — full-frame repaint like above, but prefixed
+//                              with as many "\n" bytes as the internal
+//                              MoshTerminal scrolled since the last frame,
+//                              so a downstream emulator that has a scrollback
+//                              hook or a scroll_up path sees a real scroll
+//                              and archives the correct rows. Cost: a handful
+//                              of extra bytes per frame with scrolls.
+enum MoshAckMode { MOSH_INCREMENTAL, MOSH_FULL_REPAINT, MOSH_SCROLL_REPAINT };
 
 class MoshClient {
  public:
@@ -93,6 +113,21 @@ class MoshClient {
   // poll()/the poll task.
   void onBell(std::function<void()> cb) { _onBell = cb; }
 
+  // Fires per row scrolled off the top of the internal terminal grid (see
+  // MoshTerminal::onRowShift). Lets the app maintain its own scrollback
+  // history — mosh's protocol has no history of its own, so this hook is the
+  // only place the row content is still available before it's dropped. Passes
+  // through to the internal MoshTerminal.
+  void onRowShift(std::function<void(const uint32_t*, const bool*, uint16_t)> cb) {
+    _term.onRowShift(std::move(cb));
+  }
+
+  // Also archive non-blank rows through onRowShift right before every full
+  // clear (\x1b[2J / \x1b[3J). See MoshTerminal::setPreserveOnClear — opt-in,
+  // useful for mosh sessions where fast bursts arrive as clear+repaint diffs
+  // rather than \n-driven scrolls.
+  void setPreserveOnClear(bool on) { _term.setPreserveOnClear(on); }
+
  private:
   static const uint64_t DIRECTION_MASK = (uint64_t)1 << 63;
   static const uint64_t SEQUENCE_MASK  = ~DIRECTION_MASK;
@@ -108,9 +143,13 @@ class MoshClient {
 
   // Serialize the current MoshTerminal grid into a full-screen repaint escape
   // stream (clear + per-row text + cursor). Fed to onHostBytes in
-  // MOSH_FULL_REPAINT mode so a downstream emulator always gets a drift-free
-  // full frame while we still ack incrementally on the wire.
-  void buildRepaint(std::string& out);
+  // MOSH_FULL_REPAINT / MOSH_SCROLL_REPAINT modes so a downstream emulator
+  // always gets a drift-free full frame while we still ack incrementally on
+  // the wire. `scrollsHint` (used by SCROLL_REPAINT) prepends that many "\n"
+  // bytes at the bottom of the visible area so a downstream emulator's own
+  // scroll_up path fires and archives the outgoing rows into its scrollback
+  // BEFORE the frame's `\x1b[2J` clear wipes them. 0 = plain full repaint.
+  void buildRepaint(std::string& out, uint32_t scrollsHint = 0);
 
   static void taskTrampoline(void* arg);
 
@@ -137,6 +176,15 @@ class MoshClient {
   uint64_t _serverNewNum = 0;   // last server state number we've seen
   uint64_t _userNum = 0;        // monotonic user state number (advanced per event)
   std::string _lastUserDiff;    // idempotently re-sent until the server advances
+
+  // Unacked user events in state-order: (state_num, event_bytes). On each
+  // outgoing frame we concat the bytes to form the current UserStream diff
+  // "from last-acked state"; when a server frame acks a higher user state we
+  // drop everything up to that state so the diff stays bounded regardless of
+  // how long the burst runs. Without this the diff grows unbounded, blows
+  // past the UDP MTU, and the chip never gets its own packets through.
+  std::vector<std::pair<uint64_t, std::string>> _pendingEvents;
+  uint64_t _lastAckedUserNum = 0;
 
   MoshAckMode _ack = MOSH_INCREMENTAL;
   uint32_t _frames = 0;

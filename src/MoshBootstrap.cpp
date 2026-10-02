@@ -42,7 +42,8 @@ static bool parse_connect(const String& out, String& port, String& key) {
 
 bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
          String& outPort, String& outKey, const char* moshServerPath,
-         int preconnectedFd, void (*hsLock)(), void (*hsUnlock)()) {
+         int preconnectedFd, void (*hsLock)(), void (*hsUnlock)(),
+         const std::vector<std::string>& extraEnvs) {
   // -c 256: mosh must run its terminal in 256-colour mode so it preserves the
   // grey foregrounds (256-colour index 8 / grey ramp) that the deck renders as a
   // dither. With -c 8 mosh collapses fg=8 (zsh-autosuggestions) to the default
@@ -50,6 +51,30 @@ bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
   // colour info is only used for dim/grey detection — no downside.
   String cmd = String("LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 ") + moshServerPath +
                " new -s -c 256";
+  // Set env for the user's shell under mosh. Earlier we tried `-l NAME=VALUE`
+  // (mosh-server locale forwarding), but that filters out non-standard LC_*
+  // variables on at least some builds — the deck's LC_DECK et al. never
+  // reached the shell. Workaround: use mosh-server's `-- COMMAND` to run the
+  // shell wrapped in `env VAR=VAL $SHELL -l`, which bypasses that filter.
+  if (!extraEnvs.empty()) {
+    // Wrap the shell launch in `/bin/sh -c` so $SHELL gets expanded on the
+    // remote side (mosh-server exec's `--` args directly without shell
+    // interpretation, so a bare `"$SHELL"` would try to exec that literal
+    // string). Build the inner command as a double-quoted sh -c payload with
+    // single-quoted env values inside — sh handles single quotes verbatim, so
+    // values with spaces survive without expansion.
+    cmd += " -- /bin/sh -c \"exec env";
+    for (const auto& kv : extraEnvs) {
+      cmd += " '";
+      for (char c : kv) {
+        if (c == '\'') cmd += "'\\''";
+        else cmd += c;
+      }
+      cmd += "'";
+    }
+    cmd += " \\\"\\$SHELL\\\" -l\"";
+  }
+  Serial.printf("[boot] mosh-server cmd: %s\r\n", cmd.c_str());
 
   ssh_session s = ssh_new();
   if (!s) { Serial.println("[boot] ssh_new failed"); return false; }

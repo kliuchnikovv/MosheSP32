@@ -20,6 +20,10 @@ void MoshTerminal::clearAll() {
 }
 
 void MoshTerminal::scroll() {
+  _scrollsSinceRead++;
+  // Hand the row about to be discarded to the consumer (scrollback capture).
+  // Runs BEFORE the shift so cell_[0] still holds the outgoing content.
+  if (_onRowShift) _onRowShift(cell_[0], dim_[0], (uint16_t)C_);
   for (int r = 0; r + 1 < R_; r++)
     for (int c = 0; c < C_; c++) { cell_[r][c] = cell_[r + 1][c]; dim_[r][c] = dim_[r + 1][c]; }
   for (int c = 0; c < C_; c++) { cell_[R_ - 1][c] = ' '; dim_[R_ - 1][c] = false; }
@@ -48,7 +52,24 @@ void MoshTerminal::csiFinal(char f) {
     case 'G': cc_ = (p0 ? p0 : 1) - 1; break;
     case 'd': cr_ = (p0 ? p0 : 1) - 1; break;
     case 'J':
-      if (p0 == 2 || p0 == 3) clearAll();
+      if (p0 == 2 || p0 == 3) {
+        // Full-screen clear: mosh often uses this instead of \n scrolls to
+        // repaint after a fast burst (seq 1000, cat big-file, …), which loses
+        // the scroll semantics. If setPreserveOnClear(true), hand every
+        // non-blank row to the scrollback consumer BEFORE the clear so the
+        // history isn't destroyed. Opt-in because it can duplicate rows when
+        // the repaint reproduces the same content.
+        if (_preserveOnClear && _onRowShift) {
+          for (int r = 0; r < R_; r++) {
+            bool blank = true;
+            for (int c = 0; c < C_; c++) {
+              if (cell_[r][c] && cell_[r][c] != (uint32_t)' ') { blank = false; break; }
+            }
+            if (!blank) _onRowShift(cell_[r], dim_[r], (uint16_t)C_);
+          }
+        }
+        clearAll();
+      }
       else if (p0 == 0) {
         for (int c = cc_; c < C_; c++) { cell_[cr_][c] = ' '; dim_[cr_][c] = false; }
         for (int r = cr_ + 1; r < R_; r++) for (int c = 0; c < C_; c++) { cell_[r][c] = ' '; dim_[r][c] = false; }
