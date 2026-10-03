@@ -286,15 +286,9 @@ void MoshClient::buildRepaint(std::string& out, uint32_t scrollsHint) {
   for (uint16_t r = 0; r < R; r++) {
     int last = -1;
     for (uint16_t c = 0; c < C; c++) if (_term.cell(r, c) != ' ') last = c;
-    // Position + erase-to-EOL EVERY row (including fully-blank ones). The
-    // initial `\x1b[2J` SHOULD cover blank rows, but if a downstream
-    // emulator starts rendering mid-update (new frame interrupts the previous
-    // one before clear lands), a blank row that we skipped keeps whatever
-    // stale glyphs the previous frame drew there. Belt and braces: one `K`
-    // per row is 4 bytes extra but guarantees no leftover characters.
     int n = snprintf(seq, sizeof seq, "\x1b[%u;1H\x1b[K", (unsigned)(r + 1));
     out.append(seq, n);
-    if (last < 0) continue;               // nothing more to write for blank row
+    if (last < 0) continue;
     for (int c = 0; c <= last; c++) {
       bool d = _term.cellDim(r, (uint16_t)c);
       if (d != dimOn) { out += d ? "\x1b[2m" : "\x1b[22m"; dimOn = d; }  // grey run toggle
