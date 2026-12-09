@@ -80,6 +80,15 @@ class MoshClient {
   bool begin(IPAddress host, uint16_t port, const char* key_b64,
              uint16_t cols, uint16_t rows);
 
+  // Route the UDP transport through a deck-side proxy while preserving the
+  // actual mosh server endpoint passed to begin(). The proxy frame is
+  // destination IPv4 octets + destination port (network order) + mosh packet.
+  void setUdpProxy(IPAddress proxyHost, uint16_t proxyPort) {
+    _proxyHost = proxyHost;
+    _proxyPort = proxyPort;
+    _useUdpProxy = true;
+  }
+
   // Pump one iteration: send the ~200ms heartbeat/ack and drain any inbound
   // packets, decoding complete instructions into the terminal.
   void poll();
@@ -155,6 +164,9 @@ class MoshClient {
 
   IPAddress _host;
   uint16_t  _port = 0;
+  IPAddress _proxyHost;
+  uint16_t  _proxyPort = 0;
+  bool      _useUdpProxy = false;
   uint16_t  _cols = 80, _rows = 24;
 
   WiFiUDP          _udp;

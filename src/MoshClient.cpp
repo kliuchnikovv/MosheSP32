@@ -138,7 +138,15 @@ void MoshClient::sendUserStateLocked(const std::string& userDiff, uint64_t newNu
   std::string wire =
       _sess->encrypt(Message(Nonce(_seqOut++ & SEQUENCE_MASK), pt));
 
-  _udp.beginPacket(_host, _port);
+  _udp.beginPacket(_useUdpProxy ? _proxyHost : _host,
+                   _useUdpProxy ? _proxyPort : _port);
+  if (_useUdpProxy) {
+    const uint8_t header[6] = {
+      _host[0], _host[1], _host[2], _host[3],
+      (uint8_t)(_port >> 8), (uint8_t)(_port & 0xff)
+    };
+    _udp.write(header, sizeof(header));
+  }
   _udp.write((const uint8_t*)wire.data(), wire.size());
   _udp.endPacket();
 }
