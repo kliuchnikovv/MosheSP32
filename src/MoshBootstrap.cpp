@@ -49,8 +49,16 @@ bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
   // dither. With -c 8 mosh collapses fg=8 (zsh-autosuggestions) to the default
   // colour, so the client never sees it as grey. The panel is B/W, so the extra
   // colour info is only used for dim/grey detection — no downside.
-  String cmd = String("LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 ") + moshServerPath +
-               " new -s -c 256";
+  // SSH's non-interactive shell may not load the user's Homebrew PATH. Add
+  // common Homebrew and Linux locations explicitly so the same deck build can
+  // bootstrap against macOS and Linux hosts. Pick a UTF-8 locale that is
+  // actually installed on the remote host (e.g. C.utf8 on Raspberry Pi OS).
+  String cmd =
+      String("PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH; export PATH; "
+      "DECK_UTF8_LOCALE=$(locale -a 2>/dev/null | grep -iE '^(C|en_US)\\.utf-?8$' | head -n 1); "
+      "if [ -z \"$DECK_UTF8_LOCALE\" ]; then DECK_UTF8_LOCALE=en_US.UTF-8; fi; "
+      "export LANG=\"$DECK_UTF8_LOCALE\" LC_ALL=\"$DECK_UTF8_LOCALE\"; exec ") +
+      moshServerPath + " new -s -c 256";
   // Set env for the user's shell under mosh. Earlier we tried `-l NAME=VALUE`
   // (mosh-server locale forwarding), but that filters out non-standard LC_*
   // variables on at least some builds — the deck's LC_DECK et al. never
@@ -135,6 +143,7 @@ bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
   Serial.println("[boot] exec sent, reading mosh-server output ...");
 
   String out;
+  String err;
   char buf[257];
   uint32_t t0 = millis();
   while (millis() - t0 < 10000) {
@@ -143,6 +152,16 @@ bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
     if (n > 0) {
       buf[n] = 0;
       out += buf;
+    } else if (n == SSH_ERROR) {
+      break;
+    }
+    // Remote command errors (for example, mosh-server not found) are written
+    // to stderr. Drain that stream too so bootstrap failures expose the actual
+    // remote diagnostic instead of only reporting an empty stdout capture.
+    n = ssh_channel_read_timeout(ch, buf, 256, 1, 200);
+    if (n > 0) {
+      buf[n] = 0;
+      err += buf;
     } else if (n == SSH_ERROR) {
       break;
     }
@@ -159,6 +178,10 @@ bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
   if (!ok && out.length()) {
     Serial.print("[boot] raw: ");
     Serial.println(out.substring(0, out.length() < 200 ? out.length() : 200));
+  }
+  if (err.length()) {
+    Serial.print("[boot] stderr: ");
+    Serial.println(err.substring(0, err.length() < 500 ? err.length() : 500));
   }
   return ok;
 }
