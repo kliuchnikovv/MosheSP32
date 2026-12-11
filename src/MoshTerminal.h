@@ -83,6 +83,13 @@ class MoshTerminal {
   // UTF-8 decode state
   uint32_t u8cp_ = 0; int u8need_ = 0; int u8have_ = 0;
 
+  // Scroll region (DECSTBM). Rows are 0-indexed; sr_bot_ is inclusive.
+  // Initialised to full screen in init(); CSI r updates them.
+  int sr_top_ = 0, sr_bot_ = MAXR - 1;
+
+  // Saved cursor (SCP/RCP, ?1049)
+  int sc_r_ = 0, sc_c_ = 0;
+
   std::function<void(const uint32_t*, const bool*, uint16_t)> _onRowShift;
   bool     _preserveOnClear = false;
   uint32_t _scrollsSinceRead = 0;
