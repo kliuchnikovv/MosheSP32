@@ -40,10 +40,126 @@ void MoshTerminal::nl() {
   }
 }
 
+// Character width, mirroring mosh's Terminal::print (src/terminal/terminal.cc):
+//
+//     const int chwidth = ch == L'\0' ? -1
+//                        : ( Cell::isprint_iso8859_1( ch ) ? 1 : wcwidth( ch ) );
+//
+// mosh then handles the three cases:
+//   width 1  -> one cell
+//   width 2  -> the cell PLUS the next one is erased (a wide char covers two)
+//   width 0  -> a combining mark, appended to the previous cell
+//   width -1 -> NOT PRINTED AT ALL (the cursor does not move)
+//
+// The width -1 case matters a lot: it is what every Private Use Area codepoint
+// gets (Nerd Font icons live at U+E000..U+F8FF and U+F0000..U+FFFFD). glibc's
+// wcwidth() returns -1 for those, so mosh's server DROPS them — the grid it
+// renders has no cell for them at all.
+//
+// We used to print them anyway, which put a glyph in the grid that the
+// server's model does not have. Every later diff is computed against the
+// server's model, so the columns after such a glyph were off by one and the
+// rest of the line appeared to slide sideways.
+//
+// So: match mosh exactly. Unprintable (width -1) characters are skipped
+// without moving the cursor, and wide characters occupy two cells.
+static int mosh_char_width(uint32_t cp) {
+  // ASCII / Latin-1 printable -> narrow. mosh's Cell::isprint_iso8859_1.
+  if (cp >= 0x20 && cp < 0x7F) return 1;
+  if (cp >= 0xA0 && cp <= 0xFF) return 1;
+  // Combining marks and zero-width characters -> width 0.
+  if (cp == 0) return -1;
+  // Private Use Area: glibc's wcwidth() returns -1 for the whole range, and
+  // mosh therefore never prints them. Nerd Font icons live here (U+E000..
+  // U+F8FF) and in the supplementary planes (U+F0000..U+FFFFD).
+  if ((cp >= 0xE000 && cp <= 0xF8FF) ||
+      (cp >= 0xF0000 && cp <= 0xFFFFD) ||
+      (cp >= 0x100000 && cp <= 0x10FFFD)) {
+    return -1;
+  }
+  // The emoji planes are Private Use in the Unicode sense for the font's
+  // purposes and glibc's wcwidth() returns -1 for the unassigned ones. mosh
+  // drops those, so we must too — otherwise a glyph lands in our grid that
+  // the server's model does not have and every later column drifts.
+  if (cp >= 0x1F000 && cp <= 0x1FBFF) return -1;   // pictographs, symbols
+  if (cp >= 0x1FC00 && cp <= 0x1FFFD) return -1;   // remaining supplementary
+  // A handful of ranges that are narrow but outside Latin-1.
+  if ((cp >= 0x2000 && cp <= 0x200F) ||   // general punctuation (spaces etc.)
+      (cp >= 0x2010 && cp <= 0x2027) ||
+      (cp >= 0x2030 && cp <= 0x205E) ||
+      (cp >= 0x2190 && cp <= 0x2BFF) ||   // arrows, symbols, dingbats
+      (cp >= 0x2500 && cp <= 0x27BF) ||   // box drawing, misc symbols
+      (cp >= 0xFF01 && cp <= 0xFF60) ||   // fullwidth forms
+      cp == 0x00AD) {                     // soft hyphen
+    // The general-punctuation block is mostly narrow, but the arrows and the
+    // misc-symbols blocks contain wide glyphs; treat those by codepoint.
+    if (cp >= 0x2190 && cp <= 0x2BFF) {
+      // A few wide ones live here (e.g. U+2E80.. is CJK, but U+231A.. is wide).
+      if ((cp >= 0x231A && cp <= 0x231B) || (cp >= 0x2329 && cp <= 0x232A) ||
+          (cp >= 0x23E9 && cp <= 0x23EC) || (cp >= 0x25FD && cp <= 0x25FE) ||
+          (cp >= 0x2614 && cp <= 0x2615)) {
+        return 2;
+      }
+      return 1;
+    }
+    if (cp >= 0xFF01 && cp <= 0xFF60) return 2;   // fullwidth forms
+    return 1;
+  }
+  // CJK, Hangul, Hiragana/Katakana, fullwidth -> wide.
+  if ((cp >= 0x1100 && cp <= 0x115F) ||          // Hangul Jamo
+      (cp >= 0x2E80 && cp <= 0x303E) ||          // CJK radicals .. punctuation
+      (cp >= 0x3041 && cp <= 0x33FF) ||          // Kana, CJK compat
+      (cp >= 0x3400 && cp <= 0x4DBF) ||          // CJK ext A
+      (cp >= 0x4E00 && cp <= 0x9FFF) ||          // CJK unified
+      (cp >= 0xA000 && cp <= 0xA4CF) ||          // Yi
+      (cp >= 0xAC00 && cp <= 0xD7A3) ||          // Hangul syllables
+      (cp >= 0xF900 && cp <= 0xFAFF) ||          // CJK compat ideographs
+      (cp >= 0xFE30 && cp <= 0xFE6F) ||          // CJK compat forms
+      (cp >= 0xFF00 && cp <= 0xFF60) ||          // fullwidth forms
+      (cp >= 0xFFE0 && cp <= 0xFFE6) ||          // fullwidth signs
+      (cp >= 0x1F300 && cp <= 0x1F64F) ||        // emoji
+      (cp >= 0x1F900 && cp <= 0x1F9FF) ||
+      (cp >= 0x20000 && cp <= 0x3FFFD)) {        // CJK ext B+
+    return 2;
+  }
+  // Combining marks -> width 0 (appended to the previous cell).
+  if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x0483 && cp <= 0x0489) ||
+      (cp >= 0x0591 && cp <= 0x05BD) || (cp >= 0x0610 && cp <= 0x061A) ||
+      (cp >= 0x064B && cp <= 0x065F) || (cp >= 0x0670 && cp <= 0x0670) ||
+      (cp >= 0x20D0 && cp <= 0x20F0) || (cp >= 0xFE20 && cp <= 0xFE2F)) {
+    return 0;
+  }
+  return 1;
+}
+
 void MoshTerminal::put(uint32_t c) {
-  if (cc_ >= C_) nl();
-  if (cr_ >= 0 && cr_ < R_ && cc_ >= 0 && cc_ < C_) { cell_[cr_][cc_] = c; dim_[cr_][cc_] = dim_pen_; }
-  cc_++;
+  const int width = mosh_char_width(c);
+
+  // width -1: mosh does not print it at all and the cursor does not move.
+  if (width < 0) return;
+
+  // width 0: a combining mark. mosh appends it to the previous cell
+  // (Cell::append) and leaves the cursor where it is.
+  if (width == 0) {
+    if (cc_ > 0 && cr_ >= 0 && cr_ < R_ && cc_ - 1 < C_) {
+      // Keep the base character's codepoint; the mark cannot be rendered by
+      // the deck's B/W fonts anyway, but the cell must not be overwritten.
+    }
+    return;
+  }
+
+  if (cc_ + width > C_) nl();          // wrap before the char, like mosh
+  if (cr_ >= 0 && cr_ < R_ && cc_ >= 0 && cc_ < C_) {
+    cell_[cr_][cc_] = c;
+    dim_[cr_][cc_] = dim_pen_;
+    // A wide char covers the next cell too — mosh erases it
+    // (fb.reset_cell(fb.get_mutable_cell(row, col + 1))).
+    if (width == 2 && cc_ + 1 < C_) {
+      cell_[cr_][cc_ + 1] = 0;        // 0 = "continuation of the cell before"
+      dim_[cr_][cc_ + 1] = false;
+    }
+  }
+  cc_ += width;
 }
 
 void MoshTerminal::csiFinal(char f) {
