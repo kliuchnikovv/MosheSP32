@@ -86,8 +86,6 @@ bool MoshClient::begin(IPAddress host, uint16_t port, const char* key_b64,
   _snapOldNum = 0;
   _dupFrames = 0;
   _rebaseFrames = 0;
-  _needResync = false;
-  _ackHoldNum = 0;
 
   // Initial resize: the server needs our size before it will render. This is
   // naturally the first user event, so _userNum advances 0 -> 1.
@@ -121,24 +119,28 @@ void MoshClient::pushUserDiff(const std::string& userDiff) {
 void MoshClient::sendUserStateLocked(const std::string& userDiff, uint64_t newNum) {
   if (!_sess) return;
 
-  // Always ack the latest server state, even in MOSH_FULL_REPAINT. Acking 0 used
-  // to force the server to resend full frames, but that also made it re-emit a
-  // stale BEL every frame (bell edge lost). We now ack incrementally — so BELs
-  // are edge-correct — and reconstruct the full repaint locally from _term
-  // (see buildRepaint) for the downstream emulator.
+  // Acknowledge the last state we ACTUALLY APPLIED to the grid — not the last
+  // one we received.
   //
-  // Exception: when we detected a stale diff that we could not rebase, our
-  // grid and the server's are out of step. Acking the newest state would let
-  // the server keep diffing against its own model and never resend the parts
-  // we are missing. So we hold the ack back at the last state we DID apply
-  // correctly: the server then times out our ack, rewinds its base
-  // (TransportSender::update_assumed_receiver_state) and re-sends a diff that
-  // covers the whole screen — a full repaint that resynchronises us.
-  const uint64_t ack = _needResync ? _ackHoldNum : _serverNewNum;
-  if (_needResync) {
-    // Keep holding the ack until the server sends a diff we can apply.
-    // _ackHoldNum stays at the last good state.
-  }
+  // This is the heart of mosh's state sync. The server keeps a queue of the
+  // states it sent and drops those below our ack_num
+  // (TransportSender::process_acknowledgment_through). It then computes the
+  // next diff against the OLDEST state still in that queue
+  // (update_assumed_receiver_state). So:
+  //
+  //   ack = last RECEIVED state
+  //       -> we tell the server "I have state N" even when we DROPPED that
+  //          diff, so it stops sending what we missed and the divergence is
+  //          permanent. The server then sends diffs that skip the lost
+  //          content, and stale cells stay on screen forever.
+  //
+  //   ack = last APPLIED state
+  //       -> the server keeps the states we are missing in its queue and
+  //          re-sends them, so a rebased diff catches us up.
+  //
+  // _appliedServerNum tracks exactly that: it only advances when a diff is
+  // applied to the grid.
+  const uint64_t ack = _appliedServerNum;
 
   // old = highest state the server has acked. The outgoing diff carries only
   // events after that state, matching the "nest previous" rule without the
@@ -254,25 +256,9 @@ void MoshClient::poll() {
       mosh::proto::extract_state_nums(inst, ilen, &oldNum, &newNum);
 
       bool frameDropped = false;
+      bool rebased = false;
       std::string out;
       mosh::proto::extract_hoststring(inst, ilen, out);
-      // Wire trace: state numbers and the raw diff bytes. Reveals whether the
-      // server is resending a state and whether the diff is relative (BS/CR)
-      // or absolute (CUP).
-      if (_traceWire) {
-        char hex[80];
-        size_t hn = 0;
-        for (size_t i = 0; i < out.size() && hn < sizeof(hex) - 3; i++) {
-          static const char* d = "0123456789abcdef";
-          hex[hn++] = d[(unsigned char)out[i] >> 4];
-          hex[hn++] = d[(unsigned char)out[i] & 15];
-        }
-        hex[hn] = 0;
-        Serial.printf("[wire] old=%llu new=%llu applied=%llu len=%u %s%s\n",
-                      (unsigned long long)oldNum, (unsigned long long)newNum,
-                      (unsigned long long)_appliedServerNum, (unsigned)out.size(),
-                      frameDropped ? "DROP " : "APPLY ", hex);
-      }
       if (mosh::proto::is_stale_diff(oldNum, _appliedServerNum)) {
         // This diff's base state is older than the state our grid is on: the
         // server rewound its base and is re-sending a diff whose relative
@@ -291,8 +277,10 @@ void MoshClient::poll() {
           _term.restoreSnapshot();
           _term.feed((const uint8_t*)out.data(), out.size());
           _rebaseFrames++;
+          rebased = true;
           _term.clearSnapshot();
           _snapOldNum = 0;
+          if (newNum) _appliedServerNum = newNum;
         } else {
           // No snapshot for this base — we cannot rebase it, and the grid has
           // already diverged from the server's model. Applying the diff would
@@ -303,18 +291,18 @@ void MoshClient::poll() {
           // would wipe the screen and the next (partial) diff would not
           // repaint it — the screen would just go blank.
           //
-          // Instead, stop acknowledging this state for a moment
-          // (_needResync). The server rewinds its base when it does not hear
-          // an ack (TransportSender::update_assumed_receiver_state) and then
-          // re-sends from an older base — a diff that covers the whole
-          // screen, which resynchronises us.
+          // Crucially, we also do NOT advance _appliedServerNum: the ack we
+          // send must name the last state we actually applied to the grid.
+          // Acknowledging a state we dropped tells the server "I have this
+          // state", so it stops sending what we missed and the divergence
+          // becomes permanent.
           frameDropped = true;
           _dupFrames++;
-          _needResync = true;
           _term.clearSnapshot();
           _snapOldNum = 0;
         }
-        if (newNum) _appliedServerNum = newNum;
+        // NOTE: _appliedServerNum is deliberately NOT advanced on a dropped
+        // frame — it must keep naming the state the grid is really at.
         _serverNewNum = newNum ? newNum : _serverNewNum;
       } else {
         _serverNewNum = newNum ? newNum : _serverNewNum;
@@ -329,19 +317,32 @@ void MoshClient::poll() {
           if (newNum) {
             _appliedServerNum = newNum;
             _lastAppliedOldNum = oldNum;
-            // This diff applied cleanly, so the grid is in step with the
-            // server again: stop holding the ack back.
-            _ackHoldNum = newNum;
-            _needResync = false;
           }
         } else if (newNum) {
           // An instruction with no host string (e.g. an empty ack frame): it
           // carries no screen change, but it still advances the state counter.
           _appliedServerNum = newNum;
           _lastAppliedOldNum = oldNum;
-          _ackHoldNum = newNum;
-          _needResync = false;
         }
+      }
+
+      // Wire trace: state numbers and the raw diff bytes. Reveals whether the
+      // server is resending a state (old < applied) and whether the diff is
+      // relative (BS/CR) or absolute (CUP). Printed AFTER the decision so the
+      // verdict matches what actually happened.
+      if (_traceWire) {
+        char hex[80];
+        size_t hn = 0;
+        for (size_t i = 0; i < out.size() && hn < sizeof(hex) - 3; i++) {
+          static const char* d = "0123456789abcdef";
+          hex[hn++] = d[(unsigned char)out[i] >> 4];
+          hex[hn++] = d[(unsigned char)out[i] & 15];
+        }
+        hex[hn] = 0;
+        Serial.printf("[wire] old=%llu new=%llu applied=%llu len=%u %s%s\n",
+                      (unsigned long long)oldNum, (unsigned long long)newNum,
+                      (unsigned long long)_appliedServerNum, (unsigned)out.size(),
+                      rebased ? "REBASE" : (frameDropped ? "DROP  " : "APPLY "), hex);
       }
 
       // field4 ack_num = highest client user_state the server has processed.
@@ -372,7 +373,11 @@ void MoshClient::poll() {
       //
       // Sending an ack per received frame is cheap (the packet is small and
       // the link is idle) and it lets the server advance immediately.
-      if (newNum) {
+      //
+      // The ack value itself is _appliedServerNum — the last state we really
+      // applied to the grid (see sendUserStateLocked). Acknowledging a state
+      // we dropped would make the server stop sending what we missed.
+      if (newNum && !frameDropped) {
         if (_txMtx) xSemaphoreTake(_txMtx, portMAX_DELAY);
         sendUserStateLocked(_lastUserDiff, _userNum);
         _lastSend = millis();

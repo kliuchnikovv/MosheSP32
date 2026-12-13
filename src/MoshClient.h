@@ -208,11 +208,11 @@ class MoshClient {
   uint64_t _userNum = 0;        // monotonic user state number (advanced per event)
   std::string _lastUserDiff;    // idempotently re-sent until the server advances
 
-  // Highest server state number whose diff we have already applied to _term.
-  // mosh's server retransmits an unacked instruction verbatim (same old_num AND
-  // same new_num), and upstream's client drops those by remembering which
-  // states it already has. We must do the same: applying a relative diff twice
-  // duplicates the typed text ("l" -> "ll" -> "lll" -> ...).
+  // Highest server state number whose diff we have applied to _term. This is
+  // also what we acknowledge (ack_num): the server drops the states below our
+  // ack from its queue and diffs against the oldest one still in it, so
+  // acknowledging a state we did NOT apply would make the server stop sending
+  // what we missed and the divergence would become permanent.
   uint64_t _appliedServerNum = 0;
   // old_num of the last applied instruction — the state that diff was relative
   // to. Kept for diagnostics and to detect a gap in the state chain.
@@ -222,14 +222,6 @@ class MoshClient {
   uint64_t _snapOldNum = 0;
   uint32_t _dupFrames = 0;      // retransmitted/duplicate frames dropped
   uint32_t _rebaseFrames = 0;   // stale diffs rebased onto the snapshot
-  // Set when a stale diff revealed that our grid and the server's are out of
-  // step and could not be rebased. While set, the ack is held back at
-  // _ackHoldNum so the server times out our ack, rewinds its diff base and
-  // re-sends a full-screen diff that resynchronises us.
-  bool _needResync = false;
-  // The last server state we applied correctly — the ack we hold back to
-  // while resyncing.
-  uint64_t _ackHoldNum = 0;
 
   // Unacked user events in state-order: (state_num, event_bytes). On each
   // outgoing frame we concat the bytes to form the current UserStream diff
