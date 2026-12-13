@@ -67,6 +67,17 @@ void test_unknown_base_not_treated_as_stale(){
   TEST_ASSERT_FALSE(is_stale_diff(0, 5));
 }
 
+// --- retransmit detection -------------------------------------------------
+// mosh's server re-sends an unacked instruction verbatim: same old_num AND
+// same new_num. Those must be dropped by new_num, before the stale-diff
+// check gets a chance to rebase them.
+void test_duplicate_state_detected(){
+  TEST_ASSERT_TRUE(is_duplicate_state(9, 9));    // exact retransmit
+  TEST_ASSERT_TRUE(is_duplicate_state(9, 10));   // already applied
+  TEST_ASSERT_FALSE(is_duplicate_state(10, 9));  // genuinely newer
+  TEST_ASSERT_FALSE(is_duplicate_state(0, 5));   // new_num absent
+}
+
 void setup(){} void loop(){}
 int main(){ UNITY_BEGIN();
   RUN_TEST(test_varint_roundtrip);
@@ -76,4 +87,5 @@ int main(){ UNITY_BEGIN();
   RUN_TEST(test_extract_state_nums_absent);
   RUN_TEST(test_stale_diff_detected);
   RUN_TEST(test_unknown_base_not_treated_as_stale);
+  RUN_TEST(test_duplicate_state_detected);
   return UNITY_END(); }

@@ -64,6 +64,13 @@ void extract_state_nums(const uint8_t* instr, size_t len, uint64_t* oldNum, uint
 // Applying such a diff twice duplicates the typed text ("l" -> "ll" -> ...).
 bool is_stale_diff(uint64_t oldNum, uint64_t appliedNum);
 
+// True when the instruction is a verbatim retransmit of one we already
+// applied: mosh's server re-sends unacked instructions with the SAME old_num
+// and the SAME new_num, and upstream's client drops those by remembering
+// which states it already holds. Applying a retransmit duplicates the typed
+// text, because mosh's diffs are relative within a row.
+bool is_duplicate_state(uint64_t newNum, uint64_t appliedNum);
+
 } // namespace mosh::proto
 
 #endif // MOSHE_PROTO_H

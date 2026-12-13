@@ -209,6 +209,7 @@ void MoshClient::sendUserStateLocked(const std::string& userDiff, uint64_t newNu
   }
   _udp.write((const uint8_t*)wire.data(), wire.size());
   _udp.endPacket();
+  _lastTxAt = millis();
 }
 
 void MoshClient::resize(uint16_t cols, uint16_t rows) {
@@ -253,10 +254,16 @@ void MoshClient::poll() {
       // Remember the peer's timestamp so the next outgoing frame can echo it
       // back — that reply is how the peer measures our round-trip time (see
       // sendUserStateLocked). Without it the peer keeps its initial 1000 ms
-      // SRTT and answers every keystroke only every ~500 ms.
+      // SRTT and answers every keystroke only every ~250 ms.
       _tsRecvStamp = (uint16_t)(((uint8_t)m.text[0] << 8) | (uint8_t)m.text[1]);
       _tsRecvAt = millis();
       _tsRecvValid = true;
+      _lastRxAt = millis();
+      // Round-trip sample: how long between our last send and this arrival.
+      if (_lastTxAt && _lastRxAt > _lastTxAt) {
+        uint32_t r = _lastRxAt - _lastTxAt;
+        if (r < 2000) { _rttSum += r; _rttSamples++; }
+      }
 
       const uint8_t* fp = (const uint8_t*)m.text.data() + 4;  // skip BE16 ts x2
       size_t fl = m.text.size() - 4;
@@ -306,7 +313,27 @@ void MoshClient::poll() {
       bool rebased = false;
       std::string out;
       mosh::proto::extract_hoststring(inst, ilen, out);
-      if (mosh::proto::is_stale_diff(oldNum, _appliedServerNum)) {
+
+      // Retransmit? mosh's server re-sends an unacked instruction VERBATIM:
+      // TransportSender::send_to_receiver keeps `new_num = sent_states.back().num`
+      // when the current state equals the last one sent, so a resend carries
+      // the SAME old_num AND the SAME new_num.
+      //
+      // Upstream's client drops those by checking whether it already holds
+      // that state:
+      //
+      //     for (states) if (inst.new_num() == i->num) return;
+      //
+      // We must do the same. Without it a retransmit reaches the stale-diff
+      // path below, gets rebased (a 16 KB snapshot memcpy) and re-applied —
+      // pure waste. The deck trace showed 45 rebases out of 91 frames, which
+      // is where most of the sluggishness came from.
+      if (mosh::proto::is_duplicate_state(newNum, _appliedServerNum)) {
+        frameDropped = true;
+        _dupFrames++;
+        // Still process the ack below so the server stops resending.
+        _serverNewNum = newNum ? newNum : _serverNewNum;
+      } else if (mosh::proto::is_stale_diff(oldNum, _appliedServerNum)) {
         // This diff's base state is older than the state our grid is on: the
         // server rewound its base and is re-sending a diff whose relative
         // moves we have already consumed. Applying it to the current grid

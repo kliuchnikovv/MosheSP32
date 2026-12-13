@@ -127,6 +127,12 @@ class MoshClient {
   uint64_t lastAckedUserState() const { return _lastAckedUserNum; }
   // Highest server state number applied to the screen model.
   uint64_t appliedServerState() const { return _appliedServerNum; }
+  // Average observed round-trip time in ms (0 if nothing measured yet).
+  uint32_t averageRtt() const {
+    return _rttSamples ? (_rttSum / _rttSamples) : 0;
+  }
+  // Time since the last packet arrived from the server.
+  uint32_t lastRxAge() const { return millis() - _lastRxAt; }
 
   void onFrame(std::function<void()> cb) { _onFrame = cb; }
 
@@ -230,6 +236,12 @@ class MoshClient {
   uint16_t _tsRecvStamp = 0;
   uint32_t _tsRecvAt = 0;
   bool     _tsRecvValid = false;
+  // When the last packet arrived, and when we last sent one — used to report
+  // the observed round-trip time (diagnostics).
+  uint32_t _lastRxAt = 0;
+  uint32_t _lastTxAt = 0;
+  uint32_t _rttSamples = 0;
+  uint32_t _rttSum = 0;
 
   // Unacked user events in state-order: (state_num, event_bytes). On each
   // outgoing frame we concat the bytes to form the current UserStream diff

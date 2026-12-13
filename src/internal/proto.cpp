@@ -258,4 +258,26 @@ bool is_stale_diff(uint64_t oldNum, uint64_t appliedNum) {
   return oldNum < appliedNum;
 }
 
+// True when this instruction is a verbatim retransmit of one we already
+// applied.
+//
+// mosh's server re-sends an unacked instruction unchanged: its
+// TransportSender::send_to_receiver keeps `new_num = sent_states.back().num`
+// when the current state equals the last one sent, so the resend carries the
+// SAME old_num AND the SAME new_num. Upstream's client drops those:
+//
+//     for (states) if (inst.new_num() == i->num) return;
+//
+// Applying a retransmit twice is not harmless: the diffs are relative within
+// a row, so the second application shifts the cursor and rewrites the same
+// text ("l" -> "ll" -> "lll"), and a stale diff would additionally be rebased
+// — a 16 KB snapshot memcpy per copy.
+bool is_duplicate_state(uint64_t newNum, uint64_t appliedNum) {
+  // newNum == 0 means the field was absent (proto2 default): we cannot tell
+  // whether this state was seen, so apply it rather than risk dropping a
+  // genuine screen change.
+  if (newNum == 0) return false;
+  return newNum <= appliedNum;
+}
+
 } // namespace mosh::proto
