@@ -317,16 +317,23 @@ void MoshClient::poll() {
         // its exact reference state. We keep one snapshot — the grid as it
         // was at old_num — and rebase the diff onto it.
         //
-        // The snapshot is consumed by the rebase (the diff is applied ON TOP
-        // of it), so it is cleared afterwards; the next forward diff takes a
-        // fresh one.
+        // The snapshot must SURVIVE the rebase: the server re-sends the
+        // same diff (same old_num) until it hears our ack, so a one-shot
+        // snapshot meant the second copy found no snapshot, was dropped,
+        // and the server sent it again — a livelock that left the grid
+        // permanently out of step with the server's (the screen showed
+        // overlapping text and the scroll went wrong).
+        //
+        // So: restore, apply, and KEEP the snapshot for the next copy. It
+        // is replaced only when a forward diff moves the base on.
         if (_snapOldNum == oldNum && _term.hasSnapshot()) {
           _term.restoreSnapshot();
           _term.feed((const uint8_t*)out.data(), out.size());
           _rebaseFrames++;
           rebased = true;
-          _term.clearSnapshot();
-          _snapOldNum = 0;
+          // The grid now sits at newNum; the snapshot still describes
+          // oldNum, so leave both as they are: another copy of the same
+          // diff can be rebased onto it again.
           if (newNum) _appliedServerNum = newNum;
         } else {
           // No snapshot for this base — we cannot rebase it, and the grid has
@@ -345,8 +352,6 @@ void MoshClient::poll() {
           // becomes permanent.
           frameDropped = true;
           _dupFrames++;
-          _term.clearSnapshot();
-          _snapOldNum = 0;
         }
         // NOTE: _appliedServerNum is deliberately NOT advanced on a dropped
         // frame — it must keep naming the state the grid is really at.
@@ -356,7 +361,11 @@ void MoshClient::poll() {
         if (!out.empty()) {
           // Snapshot the grid BEFORE applying: it becomes the base state for
           // any later diff that arrives with old_num == the state we are on.
-          if (oldNum) {
+          //
+          // Only replace the snapshot when the base actually advances: after
+          // a rebase the snapshot still describes the OLD base, and the
+          // server may send more copies of a diff against it.
+          if (oldNum && oldNum != _snapOldNum) {
             _term.saveSnapshot();
             _snapOldNum = oldNum;
           }

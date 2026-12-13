@@ -107,6 +107,25 @@ void test_restore_snapshot_resets_cursor() {
   TEST_ASSERT_EQUAL_STRING("    l", row(t, 0).c_str());
 }
 
+// The snapshot must survive a rebase: the server re-sends the SAME diff
+// (same old_num) until it hears our ack, so a one-shot snapshot made the
+// second copy unfindable — it was dropped, the server sent it again, and
+// the grid never caught up. Rebasing twice onto the same snapshot must give
+// the same result both times.
+void test_snapshot_survives_repeated_rebase() {
+  MoshTerminal t; t.init(2, 20);
+  const char* e = "\x1b[1;5Hl";
+  t.feed((const uint8_t*)e, strlen(e));
+  t.saveSnapshot();                       // base state
+  const char* d = "\bls";
+
+  for (int i = 0; i < 3; i++) {
+    t.restoreSnapshot();
+    t.feed((const uint8_t*)d, strlen(d));
+    TEST_ASSERT_EQUAL_STRING("    ls", row(t, 0).c_str());
+  }
+}
+
 void setup() {}
 void loop() {}
 
@@ -118,5 +137,6 @@ int main() {
   RUN_TEST(test_double_apply_relative_diff_corrupts);
   RUN_TEST(test_snapshot_rebase_avoids_duplication);
   RUN_TEST(test_restore_snapshot_resets_cursor);
+  RUN_TEST(test_snapshot_survives_repeated_rebase);
   return UNITY_END();
 }
