@@ -223,6 +223,14 @@ class MoshClient {
   uint32_t _dupFrames = 0;      // retransmitted/duplicate frames dropped
   uint32_t _rebaseFrames = 0;   // stale diffs rebased onto the snapshot
 
+  // Timestamp of the last received packet and when we received it. The next
+  // outgoing frame echoes it back in the SSP header's reply field, which is
+  // how the peer measures the round-trip time. Without it the peer keeps its
+  // initial 1000 ms SRTT and sends its replies only every ~500 ms.
+  uint16_t _tsRecvStamp = 0;
+  uint32_t _tsRecvAt = 0;
+  bool     _tsRecvValid = false;
+
   // Unacked user events in state-order: (state_num, event_bytes). On each
   // outgoing frame we concat the bytes to form the current UserStream diff
   // "from last-acked state"; when a server frame acks a higher user state we

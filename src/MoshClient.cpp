@@ -86,6 +86,9 @@ bool MoshClient::begin(IPAddress host, uint16_t port, const char* key_b64,
   _snapOldNum = 0;
   _dupFrames = 0;
   _rebaseFrames = 0;
+  _tsRecvStamp = 0;
+  _tsRecvAt = 0;
+  _tsRecvValid = false;
 
   // Initial resize: the server needs our size before it will render. This is
   // naturally the first user event, so _userNum advances 0 -> 1.
@@ -153,8 +156,44 @@ void MoshClient::sendUserStateLocked(const std::string& userDiff, uint64_t newNu
       _fragId++, 0, true,
       mosh::zlib_store((const uint8_t*)inst.data(), inst.size()));
 
-  std::string pt =
-      mosh::ssp::frame_payload((uint16_t)(millis() & 0xffff), 0xffff, frag);
+  // The SSP frame carries two timestamps: our own, and a reply to the
+  // timestamp of the packet we last RECEIVED.
+  //
+  // That reply is how the peer measures the round-trip time. Upstream's
+  // Connection::new_packet does exactly this:
+  //
+  //     uint16_t outgoing_timestamp_reply = -1;
+  //     if ( now - saved_timestamp_received_at < 1000 ) {
+  //         outgoing_timestamp_reply = saved_timestamp + ( now - saved_timestamp_received_at );
+  //         saved_timestamp = -1;
+  //         saved_timestamp_received_at = 0;
+  //     }
+  //
+  // and the peer turns it into its SRTT:
+  //
+  //     if ( p.timestamp_reply != uint16_t( -1 ) ) {
+  //         double R = timestamp_diff( now, p.timestamp_reply );
+  //         SRTT = ( 1 - alpha ) * SRTT + alpha * R;
+  //     }
+  //
+  // We used to send 0xffff ("no reply") always, so the peer NEVER measured
+  // an RTT and kept its initial SRTT of 1000 ms. Its send interval is
+  // SRTT/2, so it replied to every keystroke only every ~500 ms — that was
+  // the "every keypress feels very slow" symptom.
+  uint16_t tsReply = 0xffff;
+  if (_tsRecvValid) {
+    uint32_t held = (uint32_t)(millis() - _tsRecvAt);
+    if (held < 1000) {
+      tsReply = (uint16_t)(_tsRecvStamp + held);   // 16-bit wrap is fine
+      // 0xffff means "no reply" to the peer, so it must not be used here.
+      // Upstream's Network::timestamp16() bumps it for the same reason.
+      if (tsReply == 0xffff) tsReply = 0;
+      _tsRecvValid = false;
+    }
+  }
+  uint16_t tsOwn = (uint16_t)(millis() & 0xffff);
+  if (tsOwn == 0xffff) tsOwn = 0;   // same rule as upstream
+  std::string pt = mosh::ssp::frame_payload(tsOwn, tsReply, frag);
 
   std::string wire =
       _sess->encrypt(Message(Nonce(_seqOut++ & SEQUENCE_MASK), pt));
@@ -210,6 +249,14 @@ void MoshClient::poll() {
       Message m = _sess->decrypt(std::string((const char*)rbuf, (size_t)n));
       // Require TO_CLIENT direction and room for the 4-byte SSP timestamps.
       if (!(m.nonce.val() & DIRECTION_MASK) || m.text.size() <= 14) return;
+
+      // Remember the peer's timestamp so the next outgoing frame can echo it
+      // back — that reply is how the peer measures our round-trip time (see
+      // sendUserStateLocked). Without it the peer keeps its initial 1000 ms
+      // SRTT and answers every keystroke only every ~500 ms.
+      _tsRecvStamp = (uint16_t)(((uint8_t)m.text[0] << 8) | (uint8_t)m.text[1]);
+      _tsRecvAt = millis();
+      _tsRecvValid = true;
 
       const uint8_t* fp = (const uint8_t*)m.text.data() + 4;  // skip BE16 ts x2
       size_t fl = m.text.size() - 4;
