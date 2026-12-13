@@ -87,6 +87,7 @@ bool MoshClient::begin(IPAddress host, uint16_t port, const char* key_b64,
   _dupFrames = 0;
   _rebaseFrames = 0;
   _needResync = false;
+  _ackHoldNum = 0;
 
   // Initial resize: the server needs our size before it will render. This is
   // naturally the first user event, so _userNum advances 0 -> 1.
@@ -126,13 +127,18 @@ void MoshClient::sendUserStateLocked(const std::string& userDiff, uint64_t newNu
   // are edge-correct — and reconstruct the full repaint locally from _term
   // (see buildRepaint) for the downstream emulator.
   //
-  // Exception: when we detected a stale diff (the server rewound its base and
-  // re-sent a diff whose relative moves we had already consumed), our grid and
-  // the server's are out of step. Acking 0 makes the server send init_diff() —
-  // a complete repaint — which resynchronises us. This is a one-shot: the
-  // flag is cleared as soon as we ack 0.
-  const uint64_t ack = _needResync ? 0 : _serverNewNum;
-  if (_needResync) _needResync = false;
+  // Exception: when we detected a stale diff that we could not rebase, our
+  // grid and the server's are out of step. Acking the newest state would let
+  // the server keep diffing against its own model and never resend the parts
+  // we are missing. So we hold the ack back at the last state we DID apply
+  // correctly: the server then times out our ack, rewinds its base
+  // (TransportSender::update_assumed_receiver_state) and re-sends a diff that
+  // covers the whole screen — a full repaint that resynchronises us.
+  const uint64_t ack = _needResync ? _ackHoldNum : _serverNewNum;
+  if (_needResync) {
+    // Keep holding the ack until the server sends a diff we can apply.
+    // _ackHoldNum stays at the last good state.
+  }
 
   // old = highest state the server has acked. The outgoing diff carries only
   // events after that state, matching the "nest previous" rule without the
@@ -292,15 +298,19 @@ void MoshClient::poll() {
           // already diverged from the server's model. Applying the diff would
           // shift the cursor and rewrite text on top of stale cells.
           //
-          // Drop it and let the server resend from a base we can use. The
-          // server rewinds its base on its own when it does not hear an ack
-          // (TransportSender::update_assumed_receiver_state), so the next
-          // diff will be relative to an older state — but the grid is then
-          // also cleared below, so it lines up with a full repaint.
+          // Drop the frame and do NOT clear the grid: the server only sends
+          // the cells that CHANGED against its own model, so clearing ours
+          // would wipe the screen and the next (partial) diff would not
+          // repaint it — the screen would just go blank.
+          //
+          // Instead, stop acknowledging this state for a moment
+          // (_needResync). The server rewinds its base when it does not hear
+          // an ack (TransportSender::update_assumed_receiver_state) and then
+          // re-sends from an older base — a diff that covers the whole
+          // screen, which resynchronises us.
           frameDropped = true;
           _dupFrames++;
           _needResync = true;
-          _term.clear();
           _term.clearSnapshot();
           _snapOldNum = 0;
         }
@@ -319,12 +329,18 @@ void MoshClient::poll() {
           if (newNum) {
             _appliedServerNum = newNum;
             _lastAppliedOldNum = oldNum;
+            // This diff applied cleanly, so the grid is in step with the
+            // server again: stop holding the ack back.
+            _ackHoldNum = newNum;
+            _needResync = false;
           }
         } else if (newNum) {
           // An instruction with no host string (e.g. an empty ack frame): it
           // carries no screen change, but it still advances the state counter.
           _appliedServerNum = newNum;
           _lastAppliedOldNum = oldNum;
+          _ackHoldNum = newNum;
+          _needResync = false;
         }
       }
 

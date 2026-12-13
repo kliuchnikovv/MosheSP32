@@ -223,9 +223,13 @@ class MoshClient {
   uint32_t _dupFrames = 0;      // retransmitted/duplicate frames dropped
   uint32_t _rebaseFrames = 0;   // stale diffs rebased onto the snapshot
   // Set when a stale diff revealed that our grid and the server's are out of
-  // step and could not be rebased. The next outgoing frame acks 0, which
-  // makes the server send a full repaint (init_diff) and resynchronise us.
+  // step and could not be rebased. While set, the ack is held back at
+  // _ackHoldNum so the server times out our ack, rewinds its diff base and
+  // re-sends a full-screen diff that resynchronises us.
   bool _needResync = false;
+  // The last server state we applied correctly — the ack we hold back to
+  // while resyncing.
+  uint64_t _ackHoldNum = 0;
 
   // Unacked user events in state-order: (state_num, event_bytes). On each
   // outgoing frame we concat the bytes to form the current UserStream diff
