@@ -133,6 +133,9 @@ class MoshClient {
   }
   // Time since the last packet arrived from the server.
   uint32_t lastRxAge() const { return millis() - _lastRxAt; }
+  // Milliseconds between the last outgoing packet and the frame that
+  // followed it — the round trip the user actually feels.
+  uint32_t lastFrameLatency() const { return _lastFrameLatency; }
 
   void onFrame(std::function<void()> cb) { _onFrame = cb; }
 
@@ -226,6 +229,9 @@ class MoshClient {
   // The base state of the snapshot held by MoshTerminal (see saveSnapshot).
   // A diff arriving with this old_num can be rebased onto the snapshot.
   uint64_t _snapOldNum = 0;
+  // The base state one step further back — the server rewinds by one when
+  // it re-sends a diff.
+  uint64_t _snapPrevNum = 0;
   uint32_t _dupFrames = 0;      // retransmitted/duplicate frames dropped
   uint32_t _rebaseFrames = 0;   // stale diffs rebased onto the snapshot
 
@@ -242,6 +248,9 @@ class MoshClient {
   uint32_t _lastTxAt = 0;
   uint32_t _rttSamples = 0;
   uint32_t _rttSum = 0;
+  // Milliseconds between the last outgoing packet and the frame that
+  // followed it (the round trip the user feels).
+  uint32_t _lastFrameLatency = 0;
 
   // Unacked user events in state-order: (state_num, event_bytes). On each
   // outgoing frame we concat the bytes to form the current UserStream diff

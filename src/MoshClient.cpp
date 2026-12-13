@@ -84,6 +84,7 @@ bool MoshClient::begin(IPAddress host, uint16_t port, const char* key_b64,
   _appliedServerNum = 0;  // no server state applied yet in this session
   _lastAppliedOldNum = 0;
   _snapOldNum = 0;
+  _snapPrevNum = 0;
   _dupFrames = 0;
   _rebaseFrames = 0;
   _tsRecvStamp = 0;
@@ -341,26 +342,38 @@ void MoshClient::poll() {
         // the typed characters ("l" -> "ll" -> "lll").
         //
         // Upstream mosh keeps a history of states and applies each diff to
-        // its exact reference state. We keep one snapshot — the grid as it
-        // was at old_num — and rebase the diff onto it.
+        // its exact reference state. We keep a two-deep ring of snapshots
+        // instead: the base we are sitting on, and the one before it.
+        //
+        // The server's base rewinds by ONE when it re-sends (its
+        // attempt_prospective_resend_optimization picks sent_states.front(),
+        // the oldest unacked state, which trails our ack by one). The deck
+        // trace showed exactly that pattern:
+        //
+        //     old=60 new=61  APPLY     <- normal
+        //     old=60 new=62  REBASE    <- base rewound by one
+        //
+        // so a diff arrives with old_num == applied (the current snapshot) or
+        // old_num == applied - 1 (the previous one). Both are rebasable.
         //
         // The snapshot must SURVIVE the rebase: the server re-sends the
-        // same diff (same old_num) until it hears our ack, so a one-shot
-        // snapshot meant the second copy found no snapshot, was dropped,
-        // and the server sent it again — a livelock that left the grid
-        // permanently out of step with the server's (the screen showed
-        // overlapping text and the scroll went wrong).
-        //
-        // So: restore, apply, and KEEP the snapshot for the next copy. It
-        // is replaced only when a forward diff moves the base on.
+        // same diff until it hears our ack, so a one-shot snapshot meant the
+        // second copy found no snapshot, was dropped, and the server sent it
+        // again — a livelock that left the grid permanently out of step
+        // with the server's (overlapping text, wrong scroll).
         if (_snapOldNum == oldNum && _term.hasSnapshot()) {
           _term.restoreSnapshot();
           _term.feed((const uint8_t*)out.data(), out.size());
           _rebaseFrames++;
           rebased = true;
-          // The grid now sits at newNum; the snapshot still describes
-          // oldNum, so leave both as they are: another copy of the same
-          // diff can be rebased onto it again.
+          if (newNum) _appliedServerNum = newNum;
+        } else if (_snapPrevNum == oldNum && _term.hasPrevSnapshot()) {
+          // The server rewound one step further: rebase onto the older
+          // snapshot instead of dropping the frame.
+          _term.restorePrevSnapshot();
+          _term.feed((const uint8_t*)out.data(), out.size());
+          _rebaseFrames++;
+          rebased = true;
           if (newNum) _appliedServerNum = newNum;
         } else {
           // No snapshot for this base — we cannot rebase it, and the grid has
@@ -389,11 +402,11 @@ void MoshClient::poll() {
           // Snapshot the grid BEFORE applying: it becomes the base state for
           // any later diff that arrives with old_num == the state we are on.
           //
-          // Only replace the snapshot when the base actually advances: after
-          // a rebase the snapshot still describes the OLD base, and the
-          // server may send more copies of a diff against it.
+          // The ring keeps the previous base as well, because the server
+          // rewinds by one when it re-sends.
           if (oldNum && oldNum != _snapOldNum) {
             _term.saveSnapshot();
+            _snapPrevNum = _snapOldNum;
             _snapOldNum = oldNum;
           }
           _term.feed((const uint8_t*)out.data(), out.size());
@@ -468,6 +481,16 @@ void MoshClient::poll() {
       }
 
       if (!frameDropped && !out.empty()) {
+        // Latency probe: how long between the last outgoing packet and this
+        // incoming one. On the deck this is what the user feels.
+        if (_lastTxAt) {
+          uint32_t now = millis();
+          if (now > _lastTxAt) _lastFrameLatency = now - _lastTxAt;
+        }
+        if (_traceWire) {
+          Serial.printf("[lat] frame after %ums (len=%u)\n",
+                        (unsigned)_lastFrameLatency, (unsigned)out.size());
+        }
         // Ring for each genuine new bell. Incremental ack makes the server's BEL
         // edge-correct, so a rise in _term.bellCount() is exactly one real bell.
         while (_bellSeen < _term.bellCount()) { _bellSeen++; if (_onBell) _onBell(); }

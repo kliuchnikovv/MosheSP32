@@ -126,6 +126,38 @@ void test_snapshot_survives_repeated_rebase() {
   }
 }
 
+// The ring is two deep: the server rewinds its diff base by ONE when it
+// re-sends, so a diff can arrive with old_num == applied-1 as well. The
+// previous snapshot must be reachable for that.
+//
+// The sequence mirrors the deck trace:
+//   state 60 -> 61 : diff D1, base 60  (snapshot A = state 60)
+//   state 61 -> 62 : diff D2, base 60  (server rewound -> rebase onto A)
+//   state 62 -> 63 : diff D3, base 61  (base advanced -> snapshot B = state 61)
+void test_snapshot_ring_is_two_deep() {
+  MoshTerminal t; t.init(2, 20);
+  const char* e = "\x1b[1;5Hl";
+  t.feed((const uint8_t*)e, strlen(e));
+  t.saveSnapshot();                       // A = state 60: "l"
+
+  const char* d1 = "\bls";                // 60 -> 61
+  t.feed((const uint8_t*)d1, strlen(d1));
+  TEST_ASSERT_EQUAL_STRING("    ls", row(t, 0).c_str());
+
+  // The server rewound: the same diff arrives with base 60 again.
+  t.restoreSnapshot();                    // back to state 60: "l"
+  TEST_ASSERT_EQUAL_STRING("    l", row(t, 0).c_str());
+  t.feed((const uint8_t*)d1, strlen(d1)); // reapply -> state 61 again
+  TEST_ASSERT_EQUAL_STRING("    ls", row(t, 0).c_str());
+
+  // The base advanced: a new snapshot is taken, the old one becomes B.
+  t.saveSnapshot();                       // A = state 61, B = state 60
+  TEST_ASSERT_TRUE(t.hasSnapshot());
+  TEST_ASSERT_TRUE(t.hasPrevSnapshot());
+  t.restorePrevSnapshot();                // back to state 60
+  TEST_ASSERT_EQUAL_STRING("    l", row(t, 0).c_str());
+}
+
 void setup() {}
 void loop() {}
 
@@ -138,5 +170,6 @@ int main() {
   RUN_TEST(test_snapshot_rebase_avoids_duplication);
   RUN_TEST(test_restore_snapshot_resets_cursor);
   RUN_TEST(test_snapshot_survives_repeated_rebase);
+  RUN_TEST(test_snapshot_ring_is_two_deep);
   return UNITY_END();
 }

@@ -68,7 +68,7 @@ class MoshTerminal {
   // times. Naturally-clamped to what actually happened in this internal grid.
   uint32_t takeScrollCount() { uint32_t n = _scrollsSinceRead; _scrollsSinceRead = 0; return n; }
 
-  // --- state snapshot (mosh diff base) -----------------------------------
+  // --- state snapshots (mosh diff base) ----------------------------------
   //
   // mosh's diffs are computed against a base state and are RELATIVE within a
   // row (CR / BS / CUF), so they only apply to a client sitting on exactly
@@ -78,27 +78,55 @@ class MoshTerminal {
   // cursor and rewrites text, duplicating the typed characters.
   //
   // Upstream mosh keeps a history of states and applies each diff to its
-  // exact reference state. We keep ONE snapshot — the grid as it was when we
-  // applied the diff whose old_num was N — which is enough to rebase a diff
-  // that arrives with old_num == N.
+  // exact reference state. We keep a small ring of snapshots instead.
   //
-  // saveSnapshot() records the current grid; restoreSnapshot() puts it back.
+  // Two deep is enough: the server's base either stays where it is, or it
+  // rewinds by one -- its attempt_prospective_resend_optimization picks
+  // sent_states.front(), the oldest unacked state, which is one step behind
+  // our ack. The deck trace showed exactly that pattern:
+  //
+  //     old=60 new=61  APPLY     <- normal
+  //     old=60 new=62  REBASE    <- base rewound by one
+  //     old=61 new=63  APPLY
+  //     old=61 new=64  REBASE    <- rewound by one again
+  //
+  // so a diff arrives with old_num == applied (normal) or old_num ==
+  // applied - 1 (rewound). Both are rebasable with a two-deep ring.
+  //
+  // saveSnapshot() pushes the current grid into the ring; restoreSnapshot()
+  // puts a chosen entry back.
   void saveSnapshot() {
-    memcpy(_snapCells, cell_, sizeof(_snapCells));
-    memcpy(_snapDim, dim_, sizeof(_snapDim));
-    _snapCr = cr_; _snapCc = cc_;
-    _snapCursorVisible = cursorVisible_;
-    _hasSnapshot = true;
+    // Shift the ring: the older entry falls off.
+    memcpy(_snapCellsB, _snapCellsA, sizeof(_snapCellsA));
+    memcpy(_snapDimB, _snapDimA, sizeof(_snapDimA));
+    _snapCrB = _snapCrA; _snapCcB = _snapCcA;
+    _snapCursorVisibleB = _snapCursorVisibleA;
+    _snapHasB = _snapHasA;
+    // The new entry is the current grid.
+    memcpy(_snapCellsA, cell_, sizeof(_snapCellsA));
+    memcpy(_snapDimA, dim_, sizeof(_snapDimA));
+    _snapCrA = cr_; _snapCcA = cc_;
+    _snapCursorVisibleA = cursorVisible_;
+    _snapHasA = true;
   }
-  bool hasSnapshot() const { return _hasSnapshot; }
-  // Forget the snapshot (e.g. after it was consumed by a rebased diff).
-  void clearSnapshot() { _hasSnapshot = false; }
+  // Restore the newest snapshot (the base we are sitting on).
+  bool hasSnapshot() const { return _snapHasA; }
+  // Restore the previous one (the base the server may have rewound to).
+  bool hasPrevSnapshot() const { return _snapHasB; }
+  void clearSnapshot() { _snapHasA = false; _snapHasB = false; }
   void restoreSnapshot() {
-    if (!_hasSnapshot) return;
-    memcpy(cell_, _snapCells, sizeof(cell_));
-    memcpy(dim_, _snapDim, sizeof(dim_));
-    cr_ = _snapCr; cc_ = _snapCc;
-    cursorVisible_ = _snapCursorVisible;
+    if (!_snapHasA) return;
+    memcpy(cell_, _snapCellsA, sizeof(_snapCellsA));
+    memcpy(dim_, _snapDimA, sizeof(_snapDimA));
+    cr_ = _snapCrA; cc_ = _snapCcA;
+    cursorVisible_ = _snapCursorVisibleA;
+  }
+  void restorePrevSnapshot() {
+    if (!_snapHasB) return;
+    memcpy(cell_, _snapCellsB, sizeof(_snapCellsB));
+    memcpy(dim_, _snapDimB, sizeof(_snapDimB));
+    cr_ = _snapCrB; cc_ = _snapCcB;
+    cursorVisible_ = _snapCursorVisibleB;
   }
 
  private:
@@ -128,13 +156,18 @@ class MoshTerminal {
   bool     _preserveOnClear = false;
   uint32_t _scrollsSinceRead = 0;
 
-  // Snapshot of the grid as it was at the base state of the last applied
-  // diff (see saveSnapshot/restoreSnapshot).
-  uint32_t _snapCells[MAXR][MAXC];
-  bool     _snapDim[MAXR][MAXC];
-  int      _snapCr = 0, _snapCc = 0;
-  bool     _snapCursorVisible = true;
-  bool     _hasSnapshot = false;
+  // Ring of two grid snapshots: the base we are sitting on (A) and the one
+  // before it (B), which is where the server's base can rewind to.
+  uint32_t _snapCellsA[MAXR][MAXC];
+  bool     _snapDimA[MAXR][MAXC];
+  int      _snapCrA = 0, _snapCcA = 0;
+  bool     _snapCursorVisibleA = true;
+  bool     _snapHasA = false;
+  uint32_t _snapCellsB[MAXR][MAXC];
+  bool     _snapDimB[MAXR][MAXC];
+  int      _snapCrB = 0, _snapCcB = 0;
+  bool     _snapCursorVisibleB = true;
+  bool     _snapHasB = false;
 
   void clearAll();
   void scroll();
