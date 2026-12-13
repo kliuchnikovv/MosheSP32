@@ -213,4 +213,49 @@ bool extract_hoststring(const uint8_t* instr, size_t len, std::string& out) {
   return any;
 }
 
+void extract_state_nums(const uint8_t* instr, size_t len, uint64_t* oldNum, uint64_t* newNum) {
+  uint64_t o = 0, n = 0;
+  walk_fields(instr, len, [&](int f, int w, const uint8_t* /*payload*/, size_t /*paylen*/, uint64_t value) {
+    if (w == 0 && f == 2) { o = value; return false; }
+    if (w == 0 && f == 3) { n = value; return false; }
+    return false;
+  });
+  if (oldNum) *oldNum = o;
+  if (newNum) *newNum = n;
+}
+
+// Decide whether an incoming server diff must be dropped because its base
+// state is older than the state our screen model is already on.
+//
+// mosh's diffs are computed against a base state and are RELATIVE within a
+// row (CR / BS / CUF), so a diff is only meaningful for a client sitting on
+// exactly that base state. The server picks the base from its own belief
+// about our screen (assumed_receiver_state) and may REWIND that belief
+// (TransportSender::attempt_prospective_resend_optimization resets
+// assumed_receiver_state to sent_states.begin() when a resend would be
+// cheaper), then re-sends the same diff under a NEW new_num.
+//
+// Seen on the deck:
+//     old=4 new=5  -> diff applied, row reads "ls x"
+//     old=4 new=6  -> SAME diff again, row reads "lls x"
+// The second frame is not a retransmit (new_num differs), so a dedup on
+// new_num misses it. Its old_num (4) is below the state already applied (5),
+// which means the diff replays moves we have already consumed. Applying it
+// again shifts the cursor one column left and rewrites the same text, so a
+// single typed character grows to "l", "ll", "lll", "llll".
+//
+// Upstream mosh keeps a history of states and applies each diff to its exact
+// reference state; with a single grid the equivalent rule is to apply a diff
+// only when the grid is on the diff's base state.
+//
+// Returns true when the diff must be dropped.
+bool is_stale_diff(uint64_t oldNum, uint64_t appliedNum) {
+  // oldNum == 0 means the field was absent (proto2 default): we cannot tell
+  // what the diff is relative to, so apply it rather than risk dropping a
+  // genuine screen change.
+  if (oldNum == 0) return false;
+  // The diff's base is behind our current state: we already consumed it.
+  return oldNum < appliedNum;
+}
+
 } // namespace mosh::proto

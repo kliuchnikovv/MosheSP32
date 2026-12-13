@@ -81,6 +81,12 @@ bool MoshClient::begin(IPAddress host, uint16_t port, const char* key_b64,
   _lastUserDiff.clear();   // fresh accumulated UserStream for this session
   _pendingEvents.clear();
   _lastAckedUserNum = 0;
+  _appliedServerNum = 0;  // no server state applied yet in this session
+  _lastAppliedOldNum = 0;
+  _snapOldNum = 0;
+  _dupFrames = 0;
+  _rebaseFrames = 0;
+  _needResync = false;
 
   // Initial resize: the server needs our size before it will render. This is
   // naturally the first user event, so _userNum advances 0 -> 1.
@@ -119,7 +125,14 @@ void MoshClient::sendUserStateLocked(const std::string& userDiff, uint64_t newNu
   // stale BEL every frame (bell edge lost). We now ack incrementally — so BELs
   // are edge-correct — and reconstruct the full repaint locally from _term
   // (see buildRepaint) for the downstream emulator.
-  const uint64_t ack = _serverNewNum;
+  //
+  // Exception: when we detected a stale diff (the server rewound its base and
+  // re-sent a diff whose relative moves we had already consumed), our grid and
+  // the server's are out of step. Acking 0 makes the server send init_diff() —
+  // a complete repaint — which resynchronises us. This is a one-shot: the
+  // flag is cleared as soon as we ack 0.
+  const uint64_t ack = _needResync ? 0 : _serverNewNum;
+  if (_needResync) _needResync = false;
 
   // old = highest state the server has acked. The outgoing diff carries only
   // events after that state, matching the "nest previous" rule without the
@@ -168,8 +181,11 @@ void MoshClient::sendKey(uint8_t c) {
 }
 
 void MoshClient::poll() {
-  // Heartbeat/ack: idempotently re-send the last user diff at its state number
-  // every ~200ms. This keeps our ack current and re-drives unacked input.
+  // Heartbeat: idempotently re-send the last user diff at its state number
+  // every ~200ms, so unacked input keeps being re-driven and the server keeps
+  // seeing us. The ACK of the server's screen state is NOT sent from here —
+  // it goes out as soon as a frame is received (see poll() below), which is
+  // what keeps the server from re-sending the same diff over and over.
   if (millis() - _lastSend > 200) {
     if (_txMtx) xSemaphoreTake(_txMtx, portMAX_DELAY);
     sendUserStateLocked(_lastUserDiff, _userNum);
@@ -203,7 +219,114 @@ void MoshClient::poll() {
         return;
       }
 
-      _serverNewNum = mosh::proto::find_varint(inst, ilen, 3, _serverNewNum);
+      // The transport instruction carries the state numbers:
+      //   field2 old_num — the state this diff is RELATIVE TO (its base)
+      //   field3 new_num — the state this diff produces
+      //
+      // mosh's diffs are computed against a base state and are RELATIVE
+      // within a row (CR / BS / CUF), so they are only valid for a client
+      // that is sitting on exactly that base state.
+      //
+      // The server picks the base from its own belief about our screen
+      // (assumed_receiver_state), and it may REWIND that belief
+      // (TransportSender::attempt_prospective_resend_optimization resets
+      // assumed_receiver_state to sent_states.begin() when a resend would be
+      // cheaper). It then re-sends the very same diff under a NEW new_num.
+      // Observed on the deck:
+      //     old=4 new=5  -> the diff is applied, the row reads "ls x"
+      //     old=4 new=6  -> the SAME diff again, the row reads "lls x"
+      // The second frame is not a retransmit (its new_num differs), so a
+      // dedup on new_num does not catch it — but its old_num (4) is BELOW the
+      // state we already applied (5), which means the diff replays something
+      // we have already consumed.
+      //
+      // Upstream mosh handles this by keeping a history of states and
+      // applying each diff to its exact reference state; we keep a single
+      // grid, so the equivalent rule is: apply the diff only when the grid
+      // is sitting on the diff's base state.
+      uint64_t oldNum = 0, newNum = 0;
+      mosh::proto::extract_state_nums(inst, ilen, &oldNum, &newNum);
+
+      bool frameDropped = false;
+      std::string out;
+      mosh::proto::extract_hoststring(inst, ilen, out);
+      // Wire trace: state numbers and the raw diff bytes. Reveals whether the
+      // server is resending a state and whether the diff is relative (BS/CR)
+      // or absolute (CUP).
+      if (_traceWire) {
+        char hex[80];
+        size_t hn = 0;
+        for (size_t i = 0; i < out.size() && hn < sizeof(hex) - 3; i++) {
+          static const char* d = "0123456789abcdef";
+          hex[hn++] = d[(unsigned char)out[i] >> 4];
+          hex[hn++] = d[(unsigned char)out[i] & 15];
+        }
+        hex[hn] = 0;
+        Serial.printf("[wire] old=%llu new=%llu applied=%llu len=%u %s%s\n",
+                      (unsigned long long)oldNum, (unsigned long long)newNum,
+                      (unsigned long long)_appliedServerNum, (unsigned)out.size(),
+                      frameDropped ? "DROP " : "APPLY ", hex);
+      }
+      if (mosh::proto::is_stale_diff(oldNum, _appliedServerNum)) {
+        // This diff's base state is older than the state our grid is on: the
+        // server rewound its base and is re-sending a diff whose relative
+        // moves we have already consumed. Applying it to the current grid
+        // would shift the cursor left and rewrite the same text, duplicating
+        // the typed characters ("l" -> "ll" -> "lll").
+        //
+        // Upstream mosh keeps a history of states and applies each diff to
+        // its exact reference state. We keep one snapshot — the grid as it
+        // was at old_num — and rebase the diff onto it.
+        //
+        // The snapshot is consumed by the rebase (the diff is applied ON TOP
+        // of it), so it is cleared afterwards; the next forward diff takes a
+        // fresh one.
+        if (_snapOldNum == oldNum && _term.hasSnapshot()) {
+          _term.restoreSnapshot();
+          _term.feed((const uint8_t*)out.data(), out.size());
+          _rebaseFrames++;
+          _term.clearSnapshot();
+          _snapOldNum = 0;
+        } else {
+          // No snapshot for this base — we cannot rebase it, and the grid has
+          // already diverged from the server's model. Applying the diff would
+          // shift the cursor and rewrite text on top of stale cells.
+          //
+          // Drop it and let the server resend from a base we can use. The
+          // server rewinds its base on its own when it does not hear an ack
+          // (TransportSender::update_assumed_receiver_state), so the next
+          // diff will be relative to an older state — but the grid is then
+          // also cleared below, so it lines up with a full repaint.
+          frameDropped = true;
+          _dupFrames++;
+          _needResync = true;
+          _term.clear();
+          _term.clearSnapshot();
+          _snapOldNum = 0;
+        }
+        if (newNum) _appliedServerNum = newNum;
+        _serverNewNum = newNum ? newNum : _serverNewNum;
+      } else {
+        _serverNewNum = newNum ? newNum : _serverNewNum;
+        if (!out.empty()) {
+          // Snapshot the grid BEFORE applying: it becomes the base state for
+          // any later diff that arrives with old_num == the state we are on.
+          if (oldNum) {
+            _term.saveSnapshot();
+            _snapOldNum = oldNum;
+          }
+          _term.feed((const uint8_t*)out.data(), out.size());
+          if (newNum) {
+            _appliedServerNum = newNum;
+            _lastAppliedOldNum = oldNum;
+          }
+        } else if (newNum) {
+          // An instruction with no host string (e.g. an empty ack frame): it
+          // carries no screen change, but it still advances the state counter.
+          _appliedServerNum = newNum;
+          _lastAppliedOldNum = oldNum;
+        }
+      }
 
       // field4 ack_num = highest client user_state the server has processed.
       // Drop every pending event up to that point and track it so subsequent
@@ -219,10 +342,28 @@ void MoshClient::poll() {
         if (_txMtx) xSemaphoreGive(_txMtx);
       }
 
-      std::string out;
-      if (mosh::proto::extract_hoststring(inst, ilen, out) && !out.empty()) {
-        _term.feed((const uint8_t*)out.data(), out.size());
+      // Acknowledge the server state IMMEDIATELY.
+      //
+      // The server's ack_num is what tells it "I have state N, stop resending
+      // it". Upstream's client acknowledges the moment it receives a state
+      // (networktransport-impl.h: `sender.set_ack_num(received_states.back().num)`)
+      // and the ack rides out in the next outgoing packet. We only sent it
+      // from the 200 ms heartbeat, so between heartbeats the server kept
+      // re-sending the same diff — the deck trace showed the same (old=53,
+      // new=55) frame arriving 5 times in a row, and each repeat cost a
+      // snapshot rebase (a 16 KB memcpy) plus a re-render. That is the
+      // "every keypress feels slow" symptom.
+      //
+      // Sending an ack per received frame is cheap (the packet is small and
+      // the link is idle) and it lets the server advance immediately.
+      if (newNum) {
+        if (_txMtx) xSemaphoreTake(_txMtx, portMAX_DELAY);
+        sendUserStateLocked(_lastUserDiff, _userNum);
+        _lastSend = millis();
+        if (_txMtx) xSemaphoreGive(_txMtx);
+      }
 
+      if (!frameDropped && !out.empty()) {
         // Ring for each genuine new bell. Incremental ack makes the server's BEL
         // edge-correct, so a rise in _term.bellCount() is exactly one real bell.
         while (_bellSeen < _term.bellCount()) { _bellSeen++; if (_onBell) _onBell(); }
@@ -246,7 +387,9 @@ void MoshClient::poll() {
 
       _frames++;
       _connected = true;
-      if (_onFrame) _onFrame();
+      // A dropped duplicate still counts as a received frame, but it must not
+      // trigger a re-render: nothing changed on screen.
+      if (!frameDropped && _onFrame) _onFrame();
     } catch (const CryptoException&) {
       // Bad/forged packet — ignore and keep polling.
     }

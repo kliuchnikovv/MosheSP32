@@ -102,12 +102,31 @@ class MoshClient {
 
   void setAckMode(MoshAckMode m) { _ack = m; }
 
+  // Log every incoming instruction's state numbers and raw diff bytes to
+  // Serial. Diagnostic aid for protocol/resync issues (e.g. the grid showing
+  // duplicated text); off by default.
+  void setWireTrace(bool on) { _traceWire = on; }
+
   // Spin poll() in a dedicated FreeRTOS task with a big stack (tinfl needs it).
   void beginTask(uint32_t stack = 32768, int core = 1);
 
   const MoshTerminal& screen() const { return _term; }
   bool connected() const { return _connected; }
   uint32_t framesReceived() const { return _frames; }
+  // Server frames dropped as retransmits/duplicates (same new_num as one we
+  // already applied). Non-zero means the link is losing packets — the server
+  // resends unacked states, and we correctly ignore them.
+  uint32_t duplicateFramesDropped() const { return _dupFrames; }
+  // Stale diffs that were successfully rebased onto the state snapshot.
+  uint32_t rebasedFrames() const { return _rebaseFrames; }
+  // User events sent but not yet acked by the server. A growing count means
+  // every outgoing packet re-sends the whole backlog, which inflates latency.
+  uint32_t pendingEventCount() const { return (uint32_t)_pendingEvents.size(); }
+  // Size of the outgoing (unacked) user diff — the payload of every packet.
+  uint32_t outgoingDiffSize() const { return (uint32_t)_lastUserDiff.size(); }
+  uint64_t lastAckedUserState() const { return _lastAckedUserNum; }
+  // Highest server state number applied to the screen model.
+  uint64_t appliedServerState() const { return _appliedServerNum; }
 
   void onFrame(std::function<void()> cb) { _onFrame = cb; }
 
@@ -189,6 +208,25 @@ class MoshClient {
   uint64_t _userNum = 0;        // monotonic user state number (advanced per event)
   std::string _lastUserDiff;    // idempotently re-sent until the server advances
 
+  // Highest server state number whose diff we have already applied to _term.
+  // mosh's server retransmits an unacked instruction verbatim (same old_num AND
+  // same new_num), and upstream's client drops those by remembering which
+  // states it already has. We must do the same: applying a relative diff twice
+  // duplicates the typed text ("l" -> "ll" -> "lll" -> ...).
+  uint64_t _appliedServerNum = 0;
+  // old_num of the last applied instruction — the state that diff was relative
+  // to. Kept for diagnostics and to detect a gap in the state chain.
+  uint64_t _lastAppliedOldNum = 0;
+  // The base state of the snapshot held by MoshTerminal (see saveSnapshot).
+  // A diff arriving with this old_num can be rebased onto the snapshot.
+  uint64_t _snapOldNum = 0;
+  uint32_t _dupFrames = 0;      // retransmitted/duplicate frames dropped
+  uint32_t _rebaseFrames = 0;   // stale diffs rebased onto the snapshot
+  // Set when a stale diff revealed that our grid and the server's are out of
+  // step and could not be rebased. The next outgoing frame acks 0, which
+  // makes the server send a full repaint (init_diff) and resynchronise us.
+  bool _needResync = false;
+
   // Unacked user events in state-order: (state_num, event_bytes). On each
   // outgoing frame we concat the bytes to form the current UserStream diff
   // "from last-acked state"; when a server frame acks a higher user state we
@@ -202,6 +240,7 @@ class MoshClient {
   uint32_t _frames = 0;
   uint32_t _lastSend = 0;
   bool _connected = false;
+  bool _traceWire = false;    // log state numbers + raw diff to Serial
 
   std::function<void()> _onFrame;
   std::function<void(const uint8_t*, size_t)> _onHostBytes;

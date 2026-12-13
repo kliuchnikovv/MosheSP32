@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <functional>
 
 class MoshTerminal {
@@ -67,6 +68,39 @@ class MoshTerminal {
   // times. Naturally-clamped to what actually happened in this internal grid.
   uint32_t takeScrollCount() { uint32_t n = _scrollsSinceRead; _scrollsSinceRead = 0; return n; }
 
+  // --- state snapshot (mosh diff base) -----------------------------------
+  //
+  // mosh's diffs are computed against a base state and are RELATIVE within a
+  // row (CR / BS / CUF), so they only apply to a client sitting on exactly
+  // that base. The server may rewind its base and re-send a diff whose base
+  // is older than our current state (seen on the deck as old=4 new=6 right
+  // after old=4 new=5). Applying such a diff to the current grid shifts the
+  // cursor and rewrites text, duplicating the typed characters.
+  //
+  // Upstream mosh keeps a history of states and applies each diff to its
+  // exact reference state. We keep ONE snapshot — the grid as it was when we
+  // applied the diff whose old_num was N — which is enough to rebase a diff
+  // that arrives with old_num == N.
+  //
+  // saveSnapshot() records the current grid; restoreSnapshot() puts it back.
+  void saveSnapshot() {
+    memcpy(_snapCells, cell_, sizeof(_snapCells));
+    memcpy(_snapDim, dim_, sizeof(_snapDim));
+    _snapCr = cr_; _snapCc = cc_;
+    _snapCursorVisible = cursorVisible_;
+    _hasSnapshot = true;
+  }
+  bool hasSnapshot() const { return _hasSnapshot; }
+  // Forget the snapshot (e.g. after it was consumed by a rebased diff).
+  void clearSnapshot() { _hasSnapshot = false; }
+  void restoreSnapshot() {
+    if (!_hasSnapshot) return;
+    memcpy(cell_, _snapCells, sizeof(cell_));
+    memcpy(dim_, _snapDim, sizeof(dim_));
+    cr_ = _snapCr; cc_ = _snapCc;
+    cursorVisible_ = _snapCursorVisible;
+  }
+
  private:
   enum State { NORM, ESC, CSI, OSC, SCS };
 
@@ -93,6 +127,14 @@ class MoshTerminal {
   std::function<void(const uint32_t*, const bool*, uint16_t)> _onRowShift;
   bool     _preserveOnClear = false;
   uint32_t _scrollsSinceRead = 0;
+
+  // Snapshot of the grid as it was at the base state of the last applied
+  // diff (see saveSnapshot/restoreSnapshot).
+  uint32_t _snapCells[MAXR][MAXC];
+  bool     _snapDim[MAXR][MAXC];
+  int      _snapCr = 0, _snapCc = 0;
+  bool     _snapCursorVisible = true;
+  bool     _hasSnapshot = false;
 
   void clearAll();
   void scroll();

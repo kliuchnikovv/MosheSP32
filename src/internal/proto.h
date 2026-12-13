@@ -47,6 +47,23 @@ std::string user_resize(int w, int h);
 // Returns true iff at least one hoststring byte was extracted.
 bool extract_hoststring(const uint8_t* instr, size_t len, std::string& out);
 
+// Read the transport instruction's state numbers (proto2 defaults: 0 when the
+// field is absent):
+//   old_num = field2 — the state this diff is relative to
+//   new_num = field3 — the state this diff produces
+// The client needs both: `new_num` identifies the state (and lets a
+// retransmitted instruction be recognised and ignored), and `old_num` says
+// which reference state the diff must be applied to.
+void extract_state_nums(const uint8_t* instr, size_t len, uint64_t* oldNum, uint64_t* newNum);
+
+// True when an incoming server diff must be dropped because its base state
+// (old_num) is older than the state our screen model is already on. mosh's
+// diffs are relative within a row and are only valid for a client sitting on
+// their base state; the server may rewind its base and re-send a diff we have
+// already applied (under a new new_num, so a new_num dedup misses it).
+// Applying such a diff twice duplicates the typed text ("l" -> "ll" -> ...).
+bool is_stale_diff(uint64_t oldNum, uint64_t appliedNum);
+
 } // namespace mosh::proto
 
 #endif // MOSHE_PROTO_H

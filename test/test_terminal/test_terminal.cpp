@@ -27,6 +27,86 @@ void test_utf8_codepoint() {
   TEST_ASSERT_EQUAL_UINT32(0x2713, t.cell(0, 1));
 }
 
+// --- regression: mosh's diffs are RELATIVE within a row -------------------
+// mosh's Display::append_move emits a backspace run ("\b\b") when the cursor
+// has to step back a few columns within the same row. Applying such a diff
+// twice therefore shifts the cursor left and rewrites the same text, which
+// is what duplicated the typed character on the deck.
+//
+// This test pins the terminal's behaviour so the duplicate-guard in
+// MoshClient (which drops a retransmitted diff) is the only thing standing
+// between the grid and "llllls".
+void test_relative_backspace_diff() {
+  MoshTerminal t; t.init(2, 20);
+  const char* e = "\x1b[1;5Hl";        // cursor to col 5, write "l"
+  t.feed((const uint8_t*)e, strlen(e));
+  TEST_ASSERT_EQUAL_STRING("    l", row(t, 0).c_str());
+
+  // The next server state rewrites the cell: backspace one column, then
+  // write "ls" (this is the shape of mosh's diff for a re-render).
+  const char* d = "\bls";
+  t.feed((const uint8_t*)d, strlen(d));
+  TEST_ASSERT_EQUAL_STRING("    ls", row(t, 0).c_str());
+}
+
+// Applying the SAME relative diff twice is what corrupted the grid: the
+// second application steps the cursor one column further left and writes the
+// text again, so the character is duplicated ("l" -> "ll"). This is the
+// "llllls" the deck showed. MoshClient's duplicate guard (dropping a
+// retransmitted diff) is what prevents it.
+void test_double_apply_relative_diff_corrupts() {
+  MoshTerminal t; t.init(2, 20);
+  const char* e = "\x1b[1;5Hl";
+  t.feed((const uint8_t*)e, strlen(e));
+  const char* d = "\bls";
+  t.feed((const uint8_t*)d, strlen(d));
+  TEST_ASSERT_EQUAL_STRING("    ls", row(t, 0).c_str());
+  t.feed((const uint8_t*)d, strlen(d));   // retransmit applied twice
+  TEST_ASSERT_EQUAL_STRING("    lls", row(t, 0).c_str());  // <- the "llllls" bug
+}
+
+// --- snapshot / rebase ----------------------------------------------------
+// The real deck sequence was:
+//     old=4 new=5  -> diff applied,  row reads "ls x"
+//     old=4 new=6  -> the SAME diff,   row reads "lls x"
+// The second diff's base (4) is older than our current state (5), so it must
+// be rebased onto the snapshot taken before the 4->5 diff. Restoring the
+// snapshot and re-applying yields the same correct row, not a duplicated one.
+void test_snapshot_rebase_avoids_duplication() {
+  MoshTerminal t; t.init(2, 20);
+  const char* e = "\x1b[1;5Hl";
+  t.feed((const uint8_t*)e, strlen(e));
+
+  // Snapshot the grid at the base state (this is state "4").
+  t.saveSnapshot();
+  TEST_ASSERT_TRUE(t.hasSnapshot());
+
+  // Apply the 4 -> 5 diff.
+  const char* d = "\bls";
+  t.feed((const uint8_t*)d, strlen(d));
+  TEST_ASSERT_EQUAL_STRING("    ls", row(t, 0).c_str());
+
+  // The server rewinds its base and re-sends the same diff as 4 -> 6.
+  // Rebase it: restore the snapshot, then apply.
+  t.restoreSnapshot();
+  t.feed((const uint8_t*)d, strlen(d));
+  TEST_ASSERT_EQUAL_STRING("    ls", row(t, 0).c_str());  // no duplication
+}
+
+void test_restore_snapshot_resets_cursor() {
+  MoshTerminal t; t.init(2, 20);
+  const char* e = "\x1b[1;5Hl";
+  t.feed((const uint8_t*)e, strlen(e));
+  TEST_ASSERT_EQUAL_UINT16(5, t.cursorCol());
+  t.saveSnapshot();
+  const char* d = "\bls";
+  t.feed((const uint8_t*)d, strlen(d));
+  TEST_ASSERT_EQUAL_UINT16(6, t.cursorCol());
+  t.restoreSnapshot();
+  TEST_ASSERT_EQUAL_UINT16(5, t.cursorCol());   // cursor back to the base
+  TEST_ASSERT_EQUAL_STRING("    l", row(t, 0).c_str());
+}
+
 void setup() {}
 void loop() {}
 
@@ -34,5 +114,9 @@ int main() {
   UNITY_BEGIN();
   RUN_TEST(test_text_and_cup);
   RUN_TEST(test_utf8_codepoint);
+  RUN_TEST(test_relative_backspace_diff);
+  RUN_TEST(test_double_apply_relative_diff_corrupts);
+  RUN_TEST(test_snapshot_rebase_avoids_duplication);
+  RUN_TEST(test_restore_snapshot_resets_cursor);
   return UNITY_END();
 }
