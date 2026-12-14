@@ -242,15 +242,18 @@ void MoshClient::poll() {
     if (_txMtx) xSemaphoreGive(_txMtx);
   }
 
-  if (_udp.parsePacket() > 0) {
+  bool needAck = false;
+  bool needRender = false;
+  int pktBudget = 16;
+  while (pktBudget-- > 0 && _udp.parsePacket() > 0) {
     static uint8_t rbuf[Crypto::Session::RECEIVE_MTU];
     int n = _udp.read(rbuf, sizeof(rbuf));
-    if (n <= 0) return;
+    if (n <= 0) continue;
 
     try {
       Message m = _sess->decrypt(std::string((const char*)rbuf, (size_t)n));
       // Require TO_CLIENT direction and room for the 4-byte SSP timestamps.
-      if (!(m.nonce.val() & DIRECTION_MASK) || m.text.size() <= 14) return;
+      if (!(m.nonce.val() & DIRECTION_MASK) || m.text.size() <= 14) continue;
 
       // Remember the peer's timestamp so the next outgoing frame can echo it
       // back — that reply is how the peer measures our round-trip time (see
@@ -270,16 +273,16 @@ void MoshClient::poll() {
       size_t fl = m.text.size() - 4;
 
       mosh::ssp::Fragment frag;
-      if (!mosh::ssp::parse_fragment(fp, fl, frag)) return;
+      if (!mosh::ssp::parse_fragment(fp, fl, frag)) continue;
 
       int total = _reasm.add(frag);
-      if (total < 0) return;  // not complete yet
+      if (total < 0) continue;  // not complete yet
 
       uint8_t* inst = _inflateBuf;   // CAP-byte PSRAM scratch, owned by begin()
       size_t ilen = 0;
       if (!mosh::inflate(_reasm.data(), _reasm.size(), inst,
                          mosh::ssp::Reassembler::CAP, ilen)) {
-        return;
+        continue;
       }
 
       // The transport instruction carries the state numbers:
@@ -311,6 +314,7 @@ void MoshClient::poll() {
       mosh::proto::extract_state_nums(inst, ilen, &oldNum, &newNum);
 
       bool frameDropped = false;
+      bool isDuplicate = false;
       bool rebased = false;
       std::string out;
       mosh::proto::extract_hoststring(inst, ilen, out);
@@ -331,6 +335,7 @@ void MoshClient::poll() {
       // is where most of the sluggishness came from.
       if (mosh::proto::is_duplicate_state(newNum, _appliedServerNum)) {
         frameDropped = true;
+        isDuplicate = true;
         _dupFrames++;
         // Still process the ack below so the server stops resending.
         _serverNewNum = newNum ? newNum : _serverNewNum;
@@ -473,11 +478,12 @@ void MoshClient::poll() {
       // The ack value itself is _appliedServerNum — the last state we really
       // applied to the grid (see sendUserStateLocked). Acknowledging a state
       // we dropped would make the server stop sending what we missed.
-      if (newNum && !frameDropped) {
-        if (_txMtx) xSemaphoreTake(_txMtx, portMAX_DELAY);
-        sendUserStateLocked(_lastUserDiff, _userNum);
-        _lastSend = millis();
-        if (_txMtx) xSemaphoreGive(_txMtx);
+      // Send an ack for every applied frame AND for duplicate retransmits
+      // (we already hold that state, so acking stops the server from resending
+      // it repeatedly). Only skip the ack when a frame was genuinely dropped
+      // because we missed an earlier state and cannot rebase.
+      if (newNum && (!frameDropped || isDuplicate)) {
+        needAck = true;
       }
 
       if (!frameDropped && !out.empty()) {
@@ -514,13 +520,19 @@ void MoshClient::poll() {
 
       _frames++;
       _connected = true;
-      // A dropped duplicate still counts as a received frame, but it must not
-      // trigger a re-render: nothing changed on screen.
-      if (!frameDropped && _onFrame) _onFrame();
+      if (!frameDropped) needRender = true;
     } catch (const CryptoException&) {
       // Bad/forged packet — ignore and keep polling.
     }
   }
+
+  if (needAck) {
+    if (_txMtx) xSemaphoreTake(_txMtx, portMAX_DELAY);
+    sendUserStateLocked(_lastUserDiff, _userNum);
+    _lastSend = millis();
+    if (_txMtx) xSemaphoreGive(_txMtx);
+  }
+  if (needRender && _onFrame) _onFrame();
 }
 
 // Encode one Unicode codepoint as UTF-8 onto `s`.

@@ -93,6 +93,17 @@ bool run(IPAddress host, uint16_t sshPort, const char* user, const char* pass,
   ssh_options_set(s, SSH_OPTIONS_USER, user);
   long tmo = 12000000;  // 12s
   ssh_options_set(s, SSH_OPTIONS_TIMEOUT_USEC, &tmo);
+  // Prefer fast Curve25519 / Ed25519 / ChaCha20-Poly1305 / AES128-CTR to cut
+  // handshake CPU time on the 240 MHz ESP32-S3, keeping standard fallbacks.
+  ssh_options_set(s, SSH_OPTIONS_KEY_EXCHANGE,
+                  "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,diffie-hellman-group14-sha256");
+  ssh_options_set(s, SSH_OPTIONS_CIPHERS_C_S,
+                  "chacha20-poly1305@openssh.com,aes128-ctr,aes128-gcm@openssh.com,aes256-ctr");
+  ssh_options_set(s, SSH_OPTIONS_CIPHERS_S_C,
+                  "chacha20-poly1305@openssh.com,aes128-ctr,aes128-gcm@openssh.com,aes256-ctr");
+  ssh_options_set(s, SSH_OPTIONS_HOSTKEYS,
+                  "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256");
+  ssh_options_set(s, SSH_OPTIONS_COMPRESSION, "no");
 
   // Route the TCP through a tunnel: if the caller pre-connected the socket
   // (e.g. via the Tailscale WG stack), give libssh that fd so it skips its own
